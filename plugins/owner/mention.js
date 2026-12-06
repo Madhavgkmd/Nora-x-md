@@ -1,8 +1,21 @@
+const fs = require('fs-extra');
+const os = require('os');
+const path = require('path');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
 const { downloadContentFromMessage, jidNormalizedUser } = require('@whiskeysockets/baileys');
 const { getSection, saveSection, onSync } = require('../../lib/dbSync');
 const config = require('../../config');
 
+const execFileAsync = promisify(execFile);
+let FFMPEG_BIN = 'ffmpeg';
+try {
+    const staticPath = require('ffmpeg-static');
+    if (staticPath) FFMPEG_BIN = staticPath;
+} catch {}
+
 const CALM_ERROR = '⚠️ Something went wrong. Please try again in a moment.';
+const DEFAULT_THUMB_URL = 'https://files.catbox.moe/6vit0z.png';
 const DEFAULT_MENTION = {
     enabled: false,
     items: [
@@ -16,7 +29,6 @@ const DEFAULT_MENTION = {
 function normalizeCfg(raw) {
     const cfg = Object.assign({}, DEFAULT_MENTION, raw || {});
     if (!Array.isArray(cfg.items)) {
-        // Migrate old single-item config automatically
         if (raw?.mediaUrl || raw?.text) {
             cfg.items = [{
                 type: raw.type || 'text',
@@ -77,6 +89,66 @@ async function streamToBuffer(stream) {
     return Buffer.concat(chunks);
 }
 
+// Convert any audio buffer (mp3/m4a/wav/ogg) -> WhatsApp-playable OGG Opus PTT
+async function convertToOpusPtt(inputBuffer) {
+    const id = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+    const inPath = path.join(os.tmpdir(), `mention_in_${id}.audio`);
+    const outPath = path.join(os.tmpdir(), `mention_out_${id}.ogg`);
+
+    try {
+        await fs.writeFile(inPath, inputBuffer);
+        await execFileAsync(FFMPEG_BIN, [
+            '-y', '-i', inPath,
+            '-vn',
+            '-c:a', 'libopus',
+            '-b:a', '64k',
+            '-vbr', 'on',
+            '-compression_level', '10',
+            '-ar', '48000',
+            '-ac', '1',
+            '-f', 'ogg',
+            outPath
+        ]);
+        return await fs.readFile(outPath);
+    } finally {
+        await fs.remove(inPath).catch(() => {});
+        await fs.remove(outPath).catch(() => {});
+    }
+}
+
+// Cache thumbnail buffer for reliable short card rendering on WhatsApp
+let cachedThumb = null;
+let cachedThumbUrl = '';
+
+async function getAdReplyContext() {
+    const thumbUrl = config?.settings?.menuImage || DEFAULT_THUMB_URL;
+
+    if (!cachedThumb || cachedThumbUrl !== thumbUrl) {
+        try {
+            const res = await fetch(thumbUrl, {
+                headers: { 'User-Agent': 'Mozilla/5.0' },
+                signal: AbortSignal.timeout(15000)
+            });
+            if (res.ok) {
+                cachedThumb = Buffer.from(await res.arrayBuffer());
+                cachedThumbUrl = thumbUrl;
+            }
+        } catch {}
+    }
+
+    return {
+        externalAdReply: {
+            title: 'ɴᴏʀᴀ x ᴍᴅ ☑️',
+            body: 'ᴡʜᴀᴛꜱᴀᴘᴘ ʙᴜꜱɪɴᴇꜱꜱ • ᴠᴇʀɪꜰɪᴇᴅ',
+            mediaType: 1,
+            renderLargerThumbnail: false,
+            showAdAttribution: false,
+            ...(cachedThumb ? { thumbnail: cachedThumb } : { thumbnailUrl: thumbUrl }),
+            sourceUrl: 'https://whatsapp.com/channel/0029Vb9YZFR4IBh98euQMO1E'
+        }
+    };
+}
+
 // Permanent URL hosting (Catbox -> Uguu fallback)
 async function uploadMediaBuffer(buffer, fileName, mime) {
     const blob = new Blob([buffer], { type: mime || 'application/octet-stream' });
@@ -113,8 +185,12 @@ async function uploadMediaBuffer(buffer, fileName, mime) {
 async function buildItemFromMessage(quoted, restText) {
     if (quoted?.audioMessage) {
         const stream = await downloadContentFromMessage(quoted.audioMessage, 'audio');
-        const buf = await streamToBuffer(stream);
-        const url = await uploadMediaBuffer(buf, `mention_${Date.now()}.ogg`, 'audio/ogg');
+        const rawBuf = await streamToBuffer(stream);
+        let finalBuf = rawBuf;
+        try {
+            finalBuf = await convertToOpusPtt(rawBuf);
+        } catch {}
+        const url = await uploadMediaBuffer(finalBuf, `mention_${Date.now()}.ogg`, 'audio/ogg');
         return { type: 'audio', url, label: 'Voice Note' };
     }
 
@@ -149,7 +225,7 @@ async function buildItemFromMessage(quoted, restText) {
         return { type: 'sticker', url, label: 'Sticker' };
     }
 
-    // Direct URL passed as text (e.g. `.mention add https://files.catbox.moe/abc.ogg`)
+    // Direct URL passed as text
     if (/^https?:\/\/\S+/i.test(restText)) {
         const directUrl = restText.split(/\s+/)[0];
         const extraCap = restText.slice(directUrl.length).trim();
@@ -257,10 +333,25 @@ module.exports = [
 
             try {
                 if (chosen.type === 'audio' && chosen.url) {
+                    const res = await fetch(chosen.url, {
+                        headers: { 'User-Agent': 'Mozilla/5.0' },
+                        signal: AbortSignal.timeout(30000)
+                    });
+                    if (!res.ok) throw new Error('audio_fetch_failed');
+
+                    const rawBuf = Buffer.from(await res.arrayBuffer());
+                    let pttBuf = rawBuf;
+                    try {
+                        pttBuf = await convertToOpusPtt(rawBuf);
+                    } catch {}
+
+                    const contextInfo = await getAdReplyContext();
+
                     await sock.sendMessage(from, {
-                        audio: { url: chosen.url },
+                        audio: pttBuf,
                         mimetype: 'audio/ogg; codecs=opus',
-                        ptt: true
+                        ptt: true,
+                        contextInfo
                     }, { quoted: msg });
                 } else if (chosen.type === 'image' && chosen.url) {
                     await sock.sendMessage(from, {
@@ -312,16 +403,41 @@ module.exports = [
                 return reply('❌ *ᴀᴜᴛᴏ-ᴍᴇɴᴛɪᴏɴ ʀᴇᴘʟʏ:* OFF');
             }
 
-            // Add another voice/media/text/URL to the random pool
+            // Add single item OR multiple comma/newline-separated URLs
             if (sub === 'add') {
                 await sock.sendMessage(from, { react: { text: '⏳', key: msg.key } });
                 try {
+                    const urlMatches = !quoted ? restText.match(/https?:\/\/[^\s,]+/gi) : null;
+
+                    if (urlMatches && urlMatches.length > 1) {
+                        let addedCount = 0;
+                        for (const rawUrl of urlMatches) {
+                            const cleanUrl = rawUrl.replace(/,+$/, '');
+                            const item = await buildItemFromMessage(null, cleanUrl);
+                            if (item) {
+                                mentionCfg.items.push(item);
+                                addedCount++;
+                            }
+                        }
+
+                        if (!addedCount) {
+                            await sock.sendMessage(from, { react: { text: '⚠️', key: msg.key } });
+                            return reply('⚠️ *No valid media URLs found!*');
+                        }
+
+                        mentionCfg.enabled = true;
+                        saveMentionCfg();
+
+                        await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
+                        return reply(`✅ *ᴀᴅᴅᴇᴅ ${addedCount} ɪᴛᴇᴍꜱ!* (Total saved: *${mentionCfg.items.length}*)`);
+                    }
+
                     const item = await buildItemFromMessage(quoted, restText);
                     if (!item) {
                         await sock.sendMessage(from, { react: { text: '⚠️', key: msg.key } });
                         return reply(
                             `⚠️ *ʀᴇᴘʟʏ ᴛᴏ ᴀ ᴠᴏɪᴄᴇ / ɪᴍᴀɢᴇ / ᴠɪᴅᴇᴏ / ꜱᴛɪᴄᴋᴇʀ ᴏʀ ɢɪᴠᴇ ᴛᴇxᴛ / ᴜʀʟ!*\n` +
-                            `_Ex: Reply to a voice note with \`${p}mention add\`_`
+                            `_Ex: \`${p}mention add url1, url2\`_`
                         );
                     }
 
@@ -408,7 +524,7 @@ module.exports = [
                 `┃ *ꜱᴀᴠᴇᴅ ɪᴛᴇᴍꜱ:* ${mentionCfg.items.length} (Random Shuffle)\n` +
                 `╰━━━━━━━━━━━━━━━━━━━━━━╯\n\n` +
                 `*◈ ᴄᴏᴍᴍᴀɴᴅꜱ:*\n` +
-                `• \`${p}mention add\` — Reply to Voice/Image/Video/Sticker (or pass text/URL) to add\n` +
+                `• \`${p}mention add\` — Reply to Voice/Image/Video/Sticker (or pass text / url1, url2)\n` +
                 `• \`${p}mention set\` — Replace all with one item\n` +
                 `• \`${p}mention list\` — View all saved replies & URLs\n` +
                 `• \`${p}mention del 1\` — Delete item #1\n` +
