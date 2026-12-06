@@ -16,7 +16,12 @@ const messageHandler = require('./handlers');
 const { pullAllStores } = require('./lib/dbSync');
 
 const CHANNEL_INVITE_CODE = '0029Vb9YZFR4IBh98euQMO1E';
+const MAX_RECONNECT_ATTEMPTS = 5;
+
 let hasSentWelcome = false;
+let hasPulledStores = false;
+let isReconnecting = false;
+let reconnectAttempts = 0;
 
 // 🌐 Render Port Binding
 const PORT = process.env.PORT || 3000;
@@ -84,7 +89,12 @@ async function autoJoinChannel(sock) {
 
 async function startBot() {
     await restoreSession();
-    await pullAllStores();
+
+    // Only pull MongoDB stores once per boot
+    if (!hasPulledStores) {
+        hasPulledStores = true;
+        await pullAllStores();
+    }
 
     const { state, saveCreds } = await useMultiFileAuthState('session_auth_info');
     const { version } = await fetchLatestBaileysVersion();
@@ -123,22 +133,63 @@ async function startBot() {
         const { connection, lastDisconnect } = update;
 
         if (connection === 'close') {
-            const statusCode = lastDisconnect?.error?.output?.statusCode;
+            const err = lastDisconnect?.error;
+            const statusCode = err?.output?.statusCode || err?.statusCode || 'unknown';
+            const reason = err?.output?.payload?.message || err?.message || 'Unknown reason';
 
-            if (statusCode === DisconnectReason.loggedOut || statusCode === 500) {
-                console.log('\n❌ You logged out. Please change the session id.');
-                console.log('⚠️ Please change your session id if you face any error in bot.\n');
+            console.log(`⚠️ Connection closed | Code: ${statusCode} | Reason: ${reason}`);
 
-                try {
-                    fs.rmSync(path.join(__dirname, 'session_auth_info'), { recursive: true, force: true });
-                    console.log('🗑️ Bad session deleted. Restart panel to pair again.');
-                    process.exit(0);
-                } catch {}
-            } else {
-                console.log('🔄 Reconnecting...');
-                startBot();
+            // Clean up old listeners before any exit/reconnect
+            try { sock.ev.removeAllListeners(); } catch {}
+
+            // 🛑 Fatal errors -> STOP cleanly (exit 0 so start.js won't respawn)
+            const fatalCodes = [
+                DisconnectReason.loggedOut,          // 401
+                DisconnectReason.badSession,         // 500
+                DisconnectReason.connectionReplaced, // 440 (another instance running)
+                403,                                 // Forbidden / Banned
+                405                                  // Outdated Baileys / Handshake rejected
+            ];
+
+            if (fatalCodes.includes(statusCode)) {
+                console.log(`\n❌ Fatal disconnect (${statusCode}). Stopping bot to protect your WhatsApp account.`);
+                if (statusCode === DisconnectReason.loggedOut || statusCode === DisconnectReason.badSession) {
+                    try {
+                        fs.rmSync(path.join(__dirname, 'session_auth_info'), { recursive: true, force: true });
+                        console.log('🗑️ Bad session deleted. Generate a fresh SESSION_ID.');
+                    } catch {}
+                }
+                if (statusCode === DisconnectReason.connectionReplaced) {
+                    console.log('⚠️ Same SESSION_ID is running somewhere else! Stop the other instance.');
+                }
+                if (statusCode === 405) {
+                    console.log('⚠️ Update @whiskeysockets/baileys in package.json (405 Method Not Allowed).');
+                }
+                return process.exit(0);
             }
+
+            // 🛑 Prevent infinite spam loop
+            if (isReconnecting) return;
+            reconnectAttempts++;
+
+            if (reconnectAttempts > MAX_RECONNECT_ATTEMPTS) {
+                console.log(`\n🛑 Max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached. Stopping cleanly to avoid WhatsApp ban.`);
+                return process.exit(0);
+            }
+
+            isReconnecting = true;
+            const delayMs = reconnectAttempts * 5000; // 5s, 10s, 15s, 20s, 25s
+            console.log(`🔄 Reconnecting in ${delayMs / 1000}s... (Attempt ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})`);
+
+            setTimeout(() => {
+                isReconnecting = false;
+                startBot();
+            }, delayMs);
+
         } else if (connection === 'open') {
+            reconnectAttempts = 0;
+            isReconnecting = false;
+
             const botName = config.settings?.botName || 'NORA X MD';
 
             console.log(`\n====================================`);
