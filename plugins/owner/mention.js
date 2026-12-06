@@ -1,3 +1,4 @@
+const axios = require('axios');
 const fs = require('fs-extra');
 const os = require('os');
 const path = require('path');
@@ -126,14 +127,13 @@ async function getAdReplyContext() {
 
     if (!cachedThumb || cachedThumbUrl !== thumbUrl) {
         try {
-            const res = await fetch(thumbUrl, {
-                headers: { 'User-Agent': 'Mozilla/5.0' },
-                signal: AbortSignal.timeout(15000)
+            const res = await axios.get(thumbUrl, {
+                responseType: 'arraybuffer',
+                timeout: 15000,
+                headers: { 'User-Agent': 'Mozilla/5.0' }
             });
-            if (res.ok) {
-                cachedThumb = Buffer.from(await res.arrayBuffer());
-                cachedThumbUrl = thumbUrl;
-            }
+            cachedThumb = Buffer.from(res.data);
+            cachedThumbUrl = thumbUrl;
         } catch {}
     }
 
@@ -426,25 +426,23 @@ module.exports = [
             try {
                 let sent = null;
                 if (chosen.type === 'audio' && chosen.url) {
-                    const res = await fetch(chosen.url, {
-                        headers: { 'User-Agent': 'Mozilla/5.0' },
-                        signal: AbortSignal.timeout(30000)
-                    });
-                    if (!res.ok) throw new Error(`audio_fetch_${res.status}`);
+                    const contextInfo = await getAdReplyContext();
+                    let audioPayload = { url: chosen.url };
 
-                    const rawBuf = Buffer.from(await res.arrayBuffer());
-                    let pttBuf = rawBuf;
-                    // Convert non-OGG URLs (e.g. .mp3) to proper WhatsApp OGG Opus
-                    if (!/\.ogg(\?|$)/i.test(chosen.url)) {
+                    // Only download & convert if it's NOT already an .ogg/.opus file
+                    if (!/\.(ogg|opus)(\?|$)/i.test(chosen.url)) {
                         try {
-                            pttBuf = await convertToOpusPtt(rawBuf);
+                            const res = await axios.get(chosen.url, {
+                                responseType: 'arraybuffer',
+                                timeout: 30000,
+                                headers: { 'User-Agent': 'Mozilla/5.0' }
+                            });
+                            audioPayload = await convertToOpusPtt(Buffer.from(res.data));
                         } catch {}
                     }
 
-                    const contextInfo = await getAdReplyContext();
-
                     sent = await sock.sendMessage(from, {
-                        audio: pttBuf,
+                        audio: audioPayload,
                         mimetype: 'audio/ogg; codecs=opus',
                         ptt: true,
                         contextInfo
