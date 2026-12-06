@@ -137,7 +137,7 @@ module.exports = [
                 }
 
                 const data = await fetchJsonWithRetry(
-                    `${API_BASE}/api/ytv2?url=${encodeURIComponent(targetUrl)}&quality=720`
+                    `${API_BASE}/api/ytv?url=${encodeURIComponent(targetUrl)}&quality=720`
                 );
                 const info = data?.result;
                 const videoUrl = info?.download || info?.stream_url;
