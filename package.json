@@ -4,14 +4,14 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-  "start": "node start.js"
-},
+    "start": "node start.js"
+  },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
-   "@whiskeysockets/baileys": "^7.1.0",
+    "@whiskeysockets/baileys": "^7.1.0",
     "@zorner/ytdl-core": "^1.0.1",
     "axios": "^1.21.1",
     "bgutils-js": "^4.0.3",

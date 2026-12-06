@@ -233,51 +233,6 @@ async function startBot() {
 
     sock.ev.on('messages.upsert', async (chatUpdate) => {
         try {
-            const msg = chatUpdate.messages?.[0];
-            if (msg?.message) {
-                const from = msg.key.remoteJid || 'unknown';
-                const isGroup = from.endsWith('@g.us');
-                const sender = msg.key.participant || from;
-                const pushName = msg.pushName || 'Unknown';
-                const fromMe = msg.key.fromMe ? 'YES' : 'NO';
-
-                let m = msg.message;
-                while (
-                    m?.ephemeralMessage?.message ||
-                    m?.deviceSentMessage?.message ||
-                    m?.viewOnceMessage?.message ||
-                    m?.viewOnceMessageV2?.message
-                ) {
-                    m =
-                        m.ephemeralMessage?.message ||
-                        m.deviceSentMessage?.message ||
-                        m.viewOnceMessage?.message ||
-                        m.viewOnceMessageV2?.message;
-                }
-
-                const msgType = Object.keys(m || {}).find(k => k !== 'messageContextInfo') || 'unknown';
-                const content = m?.[msgType];
-                const text =
-                    m?.conversation ||
-                    m?.extendedTextMessage?.text ||
-                    content?.caption ||
-                    content?.text ||
-                    '';
-                const ctx = content?.contextInfo || {};
-                const mentions = Array.isArray(ctx.mentionedJid) ? ctx.mentionedJid : [];
-                const isQuoted = Boolean(ctx.quotedMessage);
-
-                console.log(
-                    `\n╭━━〔 📩 WHATSAPP INCOMING 〕━━\n` +
-                    `┃ Chat     : ${from} (${isGroup ? 'GROUP' : 'PM'})\n` +
-                    `┃ Sender   : ${sender} (${pushName}) | fromMe: ${fromMe}\n` +
-                    `┃ Type     : ${msgType}${isQuoted ? ' [REPLY]' : ''}\n` +
-                    (text ? `┃ Text     : ${text}\n` : '') +
-                    (mentions.length ? `┃ Mentions : ${mentions.join(', ')}\n` : '') +
-                    `╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━`
-                );
-            }
-
             await messageHandler(sock, chatUpdate);
         } catch (err) {
             console.error('❌ Handler Error:', err.message);

@@ -1,22 +1,8 @@
-const axios = require('axios');
-const fs = require('fs-extra');
-const os = require('os');
-const path = require('path');
-const { execFile } = require('child_process');
-const { promisify } = require('util');
 const { downloadContentFromMessage, jidNormalizedUser } = require('@whiskeysockets/baileys');
 const { getSection, saveSection, onSync } = require('../../lib/dbSync');
 const config = require('../../config');
 
-const execFileAsync = promisify(execFile);
-let FFMPEG_BIN = 'ffmpeg';
-try {
-    const staticPath = require('ffmpeg-static');
-    if (staticPath) FFMPEG_BIN = staticPath;
-} catch {}
-
 const CALM_ERROR = '⚠️ Something went wrong. Please try again in a moment.';
-const DEFAULT_THUMB_URL = 'https://files.catbox.moe/6vit0z.png';
 const DEFAULT_MENTION = {
     enabled: false,
     items: [
@@ -30,6 +16,7 @@ const DEFAULT_MENTION = {
 function normalizeCfg(raw) {
     const cfg = Object.assign({}, DEFAULT_MENTION, raw || {});
     if (!Array.isArray(cfg.items)) {
+        // Migrate old single-item config automatically
         if (raw?.mediaUrl || raw?.text) {
             cfg.items = [{
                 type: raw.type || 'text',
@@ -62,14 +49,13 @@ function unwrapMsg(m) {
     if (m.ephemeralMessage) return unwrapMsg(m.ephemeralMessage.message);
     if (m.viewOnceMessage) return unwrapMsg(m.viewOnceMessage.message);
     if (m.viewOnceMessageV2) return unwrapMsg(m.viewOnceMessageV2.message);
-    if (m.viewOnceMessageV2Extension) return unwrapMsg(m.viewOnceMessageV2Extension.message);
     if (m.documentWithCaptionMessage) return unwrapMsg(m.documentWithCaptionMessage.message);
     return m;
 }
 
 const cleanDigits = (val) => String(val || '').split('@')[0].split(':')[0].replace(/\D/g, '');
 
-function getBaseOwnerNumbers(sock) {
+function getOwnerNumbers(sock) {
     const nums = new Set();
     const rawList = [config.ownerNumber, sock?.user?.id, sock?.user?.lid];
     for (const item of rawList) {
@@ -91,74 +77,15 @@ async function streamToBuffer(stream) {
     return Buffer.concat(chunks);
 }
 
-// Convert any audio buffer (mp3/m4a/wav/ogg) -> WhatsApp-playable OGG Opus PTT
-async function convertToOpusPtt(inputBuffer) {
-    const id = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
-    const inPath = path.join(os.tmpdir(), `mention_in_${id}.audio`);
-    const outPath = path.join(os.tmpdir(), `mention_out_${id}.ogg`);
-
-    try {
-        await fs.writeFile(inPath, inputBuffer);
-        await execFileAsync(FFMPEG_BIN, [
-            '-y', '-i', inPath,
-            '-vn',
-            '-c:a', 'libopus',
-            '-b:a', '64k',
-            '-vbr', 'on',
-            '-compression_level', '10',
-            '-ar', '48000',
-            '-ac', '1',
-            '-f', 'ogg',
-            outPath
-        ]);
-        return await fs.readFile(outPath);
-    } finally {
-        await fs.remove(inPath).catch(() => {});
-        await fs.remove(outPath).catch(() => {});
-    }
-}
-
-// Short thumbnail + WhatsApp Business Blue Tick context
-let cachedThumb = null;
-let cachedThumbUrl = '';
-
-async function getAdReplyContext() {
-    const thumbUrl = config?.settings?.menuImage || DEFAULT_THUMB_URL;
-
-    if (!cachedThumb || cachedThumbUrl !== thumbUrl) {
-        try {
-            const res = await axios.get(thumbUrl, {
-                responseType: 'arraybuffer',
-                timeout: 15000,
-                headers: { 'User-Agent': 'Mozilla/5.0' }
-            });
-            cachedThumb = Buffer.from(res.data);
-            cachedThumbUrl = thumbUrl;
-        } catch {}
-    }
-
-    return {
-        externalAdReply: {
-            title: 'ɴᴏʀᴀ x ᴍᴅ ☑️',
-            body: 'ᴡʜᴀᴛꜱᴀᴘᴘ ʙᴜꜱɪɴᴇꜱꜱ • ᴠᴇʀɪꜰɪᴇᴅ',
-            mediaType: 1,
-            renderLargerThumbnail: false,
-            showAdAttribution: false,
-            ...(cachedThumb ? { thumbnail: cachedThumb } : { thumbnailUrl: thumbUrl }),
-            sourceUrl: 'https://whatsapp.com/channel/0029Vb9YZFR4IBh98euQMO1E'
-        }
-    };
-}
-
-// Permanent URL hosting: Catbox -> Uguu -> Tmpfiles -> Litterbox
+// Permanent URL hosting (Catbox -> Uguu fallback)
 async function uploadMediaBuffer(buffer, fileName, mime) {
     const blob = new Blob([buffer], { type: mime || 'application/octet-stream' });
 
-    // 1. Catbox (Permanent)
     try {
         const form = new FormData();
         form.append('reqtype', 'fileupload');
         form.append('fileToUpload', blob, fileName);
+
         const res = await fetch('https://catbox.moe/user/api.php', {
             method: 'POST',
             body: form,
@@ -169,84 +96,28 @@ async function uploadMediaBuffer(buffer, fileName, mime) {
         if (res.ok && text.startsWith('http')) return text;
     } catch {}
 
-    // 2. Uguu
-    try {
-        const form = new FormData();
-        form.append('files[]', blob, fileName);
-        const res = await fetch('https://uguu.se/upload', {
-            method: 'POST',
-            body: form,
-            headers: { 'User-Agent': 'Mozilla/5.0' },
-            signal: AbortSignal.timeout(25000)
-        });
-        const data = await res.json();
-        if (data?.success && data?.files?.[0]?.url) return data.files[0].url;
-    } catch {}
-
-    // 3. Tmpfiles (Direct Link)
-    try {
-        const form = new FormData();
-        form.append('file', blob, fileName);
-        const res = await fetch('https://tmpfiles.org/api/v1/upload', {
-            method: 'POST',
-            body: form,
-            headers: { 'User-Agent': 'Mozilla/5.0' },
-            signal: AbortSignal.timeout(25000)
-        });
-        const data = await res.json();
-        if (data?.data?.url) {
-            return data.data.url.replace('http://', 'https://').replace('tmpfiles.org/', 'tmpfiles.org/dl/');
-        }
-    } catch {}
-
-    // 4. Litterbox (72h)
-    try {
-        const form = new FormData();
-        form.append('reqtype', 'fileupload');
-        form.append('time', '72h');
-        form.append('fileToUpload', blob, fileName);
-        const res = await fetch('https://litterbox.catbox.moe/resources/internals/api.php', {
-            method: 'POST',
-            body: form,
-            headers: { 'User-Agent': 'Mozilla/5.0' },
-            signal: AbortSignal.timeout(25000)
-        });
-        const text = (await res.text()).trim();
-        if (res.ok && text.startsWith('http')) return text;
-    } catch {}
+    const form = new FormData();
+    form.append('files[]', blob, fileName);
+    const res = await fetch('https://uguu.se/upload', {
+        method: 'POST',
+        body: form,
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(30000)
+    });
+    const data = await res.json();
+    if (data?.success && data?.files?.[0]?.url) return data.files[0].url;
 
     throw new Error('upload_failed');
 }
 
 async function buildItemFromMessage(quoted, restText) {
-    // 1. Replied Voice Note / Audio
     if (quoted?.audioMessage) {
         const stream = await downloadContentFromMessage(quoted.audioMessage, 'audio');
-        const rawBuf = await streamToBuffer(stream);
-        let finalBuf = rawBuf;
-        // Native WhatsApp PTT is already OGG Opus; only convert MP3/non-PTT audio
-        if (!quoted.audioMessage.ptt) {
-            try {
-                finalBuf = await convertToOpusPtt(rawBuf);
-            } catch {}
-        }
-        const url = await uploadMediaBuffer(finalBuf, `mention_${Date.now()}.ogg`, 'audio/ogg');
+        const buf = await streamToBuffer(stream);
+        const url = await uploadMediaBuffer(buf, `mention_${Date.now()}.ogg`, 'audio/ogg');
         return { type: 'audio', url, label: 'Voice Note' };
     }
 
-    // Audio sent as Document
-    if (quoted?.documentMessage && String(quoted.documentMessage.mimetype || '').startsWith('audio/')) {
-        const stream = await downloadContentFromMessage(quoted.documentMessage, 'document');
-        const rawBuf = await streamToBuffer(stream);
-        let finalBuf = rawBuf;
-        try {
-            finalBuf = await convertToOpusPtt(rawBuf);
-        } catch {}
-        const url = await uploadMediaBuffer(finalBuf, `mention_${Date.now()}.ogg`, 'audio/ogg');
-        return { type: 'audio', url, label: 'Voice Note' };
-    }
-
-    // 2. Replied Image
     if (quoted?.imageMessage) {
         const stream = await downloadContentFromMessage(quoted.imageMessage, 'image');
         const buf = await streamToBuffer(stream);
@@ -259,7 +130,6 @@ async function buildItemFromMessage(quoted, restText) {
         };
     }
 
-    // 3. Replied Video
     if (quoted?.videoMessage) {
         const stream = await downloadContentFromMessage(quoted.videoMessage, 'video');
         const buf = await streamToBuffer(stream);
@@ -272,7 +142,6 @@ async function buildItemFromMessage(quoted, restText) {
         };
     }
 
-    // 4. Replied Sticker
     if (quoted?.stickerMessage) {
         const stream = await downloadContentFromMessage(quoted.stickerMessage, 'sticker');
         const buf = await streamToBuffer(stream);
@@ -280,11 +149,11 @@ async function buildItemFromMessage(quoted, restText) {
         return { type: 'sticker', url, label: 'Sticker' };
     }
 
-    // 5. Direct URL passed as text (e.g. `.mention add https://files.catbox.moe/abc.ogg`)
+    // Direct URL passed as text (e.g. `.mention add https://files.catbox.moe/abc.ogg`)
     if (/^https?:\/\/\S+/i.test(restText)) {
         const directUrl = restText.split(/\s+/)[0];
         const extraCap = restText.slice(directUrl.length).trim();
-        if (/\.(ogg|opus|mp3|m4a|wav|aac)(\?|$)/i.test(directUrl)) {
+        if (/\.(ogg|opus|mp3|m4a|wav)(\?|$)/i.test(directUrl)) {
             return { type: 'audio', url: directUrl, label: 'Voice URL' };
         }
         if (/\.(mp4|mov|webm)(\?|$)/i.test(directUrl)) {
@@ -298,7 +167,6 @@ async function buildItemFromMessage(quoted, restText) {
         }
     }
 
-    // 6. Plain Text (direct or replied)
     const quotedText = quoted?.conversation || quoted?.extendedTextMessage?.text || '';
     const finalText = restText || quotedText;
     if (finalText) {
@@ -309,21 +177,12 @@ async function buildItemFromMessage(quoted, restText) {
 }
 
 const recentCooldown = new Map();
-const sentReplyIds = new Set();
 let lastPickedIdx = -1;
-
-function trackSentId(id) {
-    if (!id) return;
-    sentReplyIds.add(id);
-    if (sentReplyIds.size > 100) {
-        sentReplyIds.delete(sentReplyIds.values().next().value);
-    }
-}
 
 function isCoolingDown(chatJid) {
     const now = Date.now();
     const last = recentCooldown.get(chatJid) || 0;
-    if (now - last < 5000) return true;
+    if (now - last < 15000) return true;
     recentCooldown.set(chatJid, now);
     if (recentCooldown.size > 200) {
         recentCooldown.delete(recentCooldown.keys().next().value);
@@ -350,8 +209,8 @@ module.exports = [
         // 🔔 Auto-reply when owner or @all is mentioned in a group
         async before(sock, msg) {
             if (!mentionCfg.enabled || !mentionCfg.items.length) return false;
-            if (!msg?.message) return false;
-            if (msg.key?.id && sentReplyIds.has(msg.key.id)) return false;
+            if (!msg?.message || msg.key?.fromMe) return false;
+            if (msg.key?.id && String(msg.key.id).startsWith('BAE5')) return false;
 
             const from = msg.key.remoteJid;
             if (!from || !from.endsWith('@g.us')) return false;
@@ -366,9 +225,6 @@ module.exports = [
                 root.videoMessage?.caption ||
                 '';
 
-            // Ignore if it's a mention command itself
-            if (/^[.!#/]?(mention|automent|mentionreply|tagreply)\b/i.test(text.trim())) return false;
-
             const ctx =
                 root.extendedTextMessage?.contextInfo ||
                 root.imageMessage?.contextInfo ||
@@ -378,42 +234,18 @@ module.exports = [
                 {};
 
             const mentionedJids = Array.isArray(ctx.mentionedJid) ? ctx.mentionedJid : [];
-            const ownerNums = getBaseOwnerNumbers(sock);
+            const ownerNums = getOwnerNumbers(sock);
 
-            let isOwnerTagged = mentionedJids.some(jid => ownerNums.has(cleanDigits(jid)));
+            const isOwnerTagged = mentionedJids.some(jid => ownerNums.has(cleanDigits(jid)));
             const hasAllKeyword = /(^|\s)@(all|everyone|here)\b/i.test(text);
 
-            // Check text direct @number mention as well
-            if (!isOwnerTagged && text.includes('@')) {
-                for (const num of ownerNums) {
-                    if (num.length >= 7 && text.includes(`@${num}`)) {
-                        isOwnerTagged = true;
-                        break;
-                    }
-                }
-            }
-
-            // Baileys v7 LID resolution via groupMetadata + mass-tag detection
             let isMassTag = false;
-            if (!isOwnerTagged && !hasAllKeyword && mentionedJids.length > 0) {
+            if (!isOwnerTagged && !hasAllKeyword && mentionedJids.length >= 5) {
                 try {
                     const meta = await sock.groupMetadata(from);
-                    const participants = meta?.participants || [];
-
-                    // Map owner's phone number <-> LID from group participants
-                    for (const p of participants) {
-                        const pIds = [p.id, p.lid, p.phoneNumber].filter(Boolean).map(cleanDigits);
-                        if (pIds.some(d => ownerNums.has(d))) {
-                            pIds.forEach(d => ownerNums.add(d));
-                        }
-                    }
-
-                    isOwnerTagged = mentionedJids.some(jid => ownerNums.has(cleanDigits(jid)));
-
-                    if (!isOwnerTagged && mentionedJids.length >= 5 && participants.length > 0) {
-                        if (mentionedJids.length >= Math.max(5, Math.floor(participants.length * 0.6))) {
-                            isMassTag = true;
-                        }
+                    const totalMembers = meta?.participants?.length || 0;
+                    if (totalMembers > 0 && mentionedJids.length >= Math.max(5, Math.floor(totalMembers * 0.6))) {
+                        isMassTag = true;
                     }
                 } catch {}
             }
@@ -424,54 +256,34 @@ module.exports = [
             const chosen = pickRandomItem(mentionCfg.items);
 
             try {
-                let sent = null;
                 if (chosen.type === 'audio' && chosen.url) {
-                    const contextInfo = await getAdReplyContext();
-                    let audioPayload = { url: chosen.url };
-
-                    // Only download & convert if it's NOT already an .ogg/.opus file
-                    if (!/\.(ogg|opus)(\?|$)/i.test(chosen.url)) {
-                        try {
-                            const res = await axios.get(chosen.url, {
-                                responseType: 'arraybuffer',
-                                timeout: 30000,
-                                headers: { 'User-Agent': 'Mozilla/5.0' }
-                            });
-                            audioPayload = await convertToOpusPtt(Buffer.from(res.data));
-                        } catch {}
-                    }
-
-                    sent = await sock.sendMessage(from, {
-                        audio: audioPayload,
+                    await sock.sendMessage(from, {
+                        audio: { url: chosen.url },
                         mimetype: 'audio/ogg; codecs=opus',
-                        ptt: true,
-                        contextInfo
+                        ptt: true
                     }, { quoted: msg });
                 } else if (chosen.type === 'image' && chosen.url) {
-                    sent = await sock.sendMessage(from, {
+                    await sock.sendMessage(from, {
                         image: { url: chosen.url },
                         ...(chosen.caption ? { caption: chosen.caption } : {})
                     }, { quoted: msg });
                 } else if (chosen.type === 'video' && chosen.url) {
-                    sent = await sock.sendMessage(from, {
+                    await sock.sendMessage(from, {
                         video: { url: chosen.url },
                         mimetype: 'video/mp4',
                         ...(chosen.caption ? { caption: chosen.caption } : {})
                     }, { quoted: msg });
                 } else if (chosen.type === 'sticker' && chosen.url) {
-                    sent = await sock.sendMessage(from, {
+                    await sock.sendMessage(from, {
                         sticker: { url: chosen.url }
                     }, { quoted: msg });
                 } else if (chosen.text) {
-                    sent = await sock.sendMessage(from, {
+                    await sock.sendMessage(from, {
                         text: chosen.text
                     }, { quoted: msg });
                 }
-
-                if (sent?.key?.id) trackSentId(sent.key.id);
                 return true;
-            } catch (err) {
-                console.error('❌ [MENTION SEND ERROR]:', err.message);
+            } catch {
                 return false;
             }
         },
@@ -500,41 +312,16 @@ module.exports = [
                 return reply('❌ *ᴀᴜᴛᴏ-ᴍᴇɴᴛɪᴏɴ ʀᴇᴘʟʏ:* OFF');
             }
 
-            // Add single item OR multiple comma/newline-separated URLs
+            // Add another voice/media/text/URL to the random pool
             if (sub === 'add') {
                 await sock.sendMessage(from, { react: { text: '⏳', key: msg.key } });
                 try {
-                    const urlMatches = !quoted ? restText.match(/https?:\/\/[^\s,]+/gi) : null;
-
-                    if (urlMatches && urlMatches.length > 1) {
-                        let addedCount = 0;
-                        for (const rawUrl of urlMatches) {
-                            const cleanUrl = rawUrl.replace(/,+$/, '');
-                            const item = await buildItemFromMessage(null, cleanUrl);
-                            if (item) {
-                                mentionCfg.items.push(item);
-                                addedCount++;
-                            }
-                        }
-
-                        if (!addedCount) {
-                            await sock.sendMessage(from, { react: { text: '⚠️', key: msg.key } });
-                            return reply('⚠️ *No valid media URLs found!*');
-                        }
-
-                        mentionCfg.enabled = true;
-                        saveMentionCfg();
-
-                        await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-                        return reply(`✅ *ᴀᴅᴅᴇᴅ ${addedCount} ɪᴛᴇᴍꜱ!* (Total saved: *${mentionCfg.items.length}*)`);
-                    }
-
                     const item = await buildItemFromMessage(quoted, restText);
                     if (!item) {
                         await sock.sendMessage(from, { react: { text: '⚠️', key: msg.key } });
                         return reply(
                             `⚠️ *ʀᴇᴘʟʏ ᴛᴏ ᴀ ᴠᴏɪᴄᴇ / ɪᴍᴀɢᴇ / ᴠɪᴅᴇᴏ / ꜱᴛɪᴄᴋᴇʀ ᴏʀ ɢɪᴠᴇ ᴛᴇxᴛ / ᴜʀʟ!*\n` +
-                            `_Ex: Reply to voice with \`${p}mention add\` or \`${p}mention add url1, url2\`_`
+                            `_Ex: Reply to a voice note with \`${p}mention add\`_`
                         );
                     }
 
@@ -543,12 +330,8 @@ module.exports = [
                     saveMentionCfg();
 
                     await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-                    return reply(
-                        `✅ *ᴀᴅᴅᴇᴅ ${item.label.toUpperCase()}!* (Total saved: *${mentionCfg.items.length}*)\n` +
-                        (item.url ? `🔗 ${item.url}` : '')
-                    );
-                } catch (err) {
-                    console.error('❌ [MENTION ADD ERROR]:', err.message);
+                    return reply(`✅ *ᴀᴅᴅᴇᴅ ${item.label.toUpperCase()}!* (Total saved: *${mentionCfg.items.length}*)`);
+                } catch {
                     await sock.sendMessage(from, { react: { text: '❌', key: msg.key } });
                     return sock.sendMessage(from, { text: CALM_ERROR }, { quoted: msg });
                 }
@@ -572,12 +355,8 @@ module.exports = [
                     saveMentionCfg();
 
                     await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-                    return reply(
-                        `✅ *ᴍᴇɴᴛɪᴏɴ ${item.label.toUpperCase()} ꜱᴇᴛ & ᴇɴᴀʙʟᴇᴅ!*\n` +
-                        (item.url ? `🔗 ${item.url}` : '')
-                    );
-                } catch (err) {
-                    console.error('❌ [MENTION SET ERROR]:', err.message);
+                    return reply(`✅ *ᴍᴇɴᴛɪᴏɴ ${item.label.toUpperCase()} ꜱᴇᴛ & ᴇɴᴀʙʟᴇᴅ!*`);
+                } catch {
                     await sock.sendMessage(from, { react: { text: '❌', key: msg.key } });
                     return sock.sendMessage(from, { text: CALM_ERROR }, { quoted: msg });
                 }
@@ -629,7 +408,7 @@ module.exports = [
                 `┃ *ꜱᴀᴠᴇᴅ ɪᴛᴇᴍꜱ:* ${mentionCfg.items.length} (Random Shuffle)\n` +
                 `╰━━━━━━━━━━━━━━━━━━━━━━╯\n\n` +
                 `*◈ ᴄᴏᴍᴍᴀɴᴅꜱ:*\n` +
-                `• \`${p}mention add\` — Reply to Voice/Image/Video/Sticker (or pass text / url1, url2)\n` +
+                `• \`${p}mention add\` — Reply to Voice/Image/Video/Sticker (or pass text/URL) to add\n` +
                 `• \`${p}mention set\` — Replace all with one item\n` +
                 `• \`${p}mention list\` — View all saved replies & URLs\n` +
                 `• \`${p}mention del 1\` — Delete item #1\n` +
