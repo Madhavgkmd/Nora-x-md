@@ -7,6 +7,12 @@ const { promisify } = require('util');
 const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
 
 const execFileAsync = promisify(execFile);
+let FFMPEG_BIN = 'ffmpeg';
+try {
+    const staticPath = require('ffmpeg-static');
+    if (staticPath) FFMPEG_BIN = staticPath;
+} catch {}
+
 const API_BASE = (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '');
 const IMGBB_KEY = (process.env.IMGBB_API_KEY || '').trim();
 const NORA_FOOTER = '_ᴘᴏᴡᴇʀᴇᴅ ʙʏ ɴᴏʀᴀ_';
@@ -85,20 +91,20 @@ async function cleanup(...files) {
 
 async function convertToMp3Temp(inputPath) {
     const outPath = path.join(os.tmpdir(), `nova_shazam_${Date.now()}_${Math.floor(Math.random() * 10000)}.mp3`);
-    await execFileAsync('ffmpeg', [
+    await execFileAsync(FFMPEG_BIN, [
         '-y', '-i', inputPath, '-t', '25', '-vn',
         '-acodec', 'libmp3lame', '-ab', '128k', '-ar', '44100', outPath
     ]);
     return outPath;
 }
 
-// Strict Uploader Order: Catbox -> Uguu -> ImgBB (images)
+// Strict Uploader Order: Catbox -> Uguu -> Tmpfiles -> Litterbox -> ImgBB (images)
 async function uploadMediaUrl(filePath, fileName) {
     const fileBuf = await fs.readFile(filePath);
     const blob = new Blob([fileBuf]);
     const isImage = /\.(jpe?g|png|webp|gif|bmp)$/i.test(fileName);
 
-    // 1. Catbox
+    // 1. Catbox (Permanent)
     try {
         const form = new FormData();
         form.append('reqtype', 'fileupload');
@@ -107,7 +113,7 @@ async function uploadMediaUrl(filePath, fileName) {
             method: 'POST',
             body: form,
             headers: { 'User-Agent': 'Mozilla/5.0' },
-            signal: AbortSignal.timeout(20000)
+            signal: AbortSignal.timeout(25000)
         });
         const text = (await res.text()).trim();
         if (res.ok && text.startsWith('http')) return { url: text, host: 'Catbox' };
@@ -121,13 +127,48 @@ async function uploadMediaUrl(filePath, fileName) {
             method: 'POST',
             body: form,
             headers: { 'User-Agent': 'Mozilla/5.0' },
-            signal: AbortSignal.timeout(20000)
+            signal: AbortSignal.timeout(25000)
         });
         const data = await res.json();
         if (data?.success && data?.files?.[0]?.url) return { url: data.files[0].url, host: 'Uguu' };
     } catch {}
 
-    // 3. ImgBB (Images only, requires IMGBB_API_KEY)
+    // 3. Tmpfiles (Direct Link)
+    try {
+        const form = new FormData();
+        form.append('file', blob, fileName);
+        const res = await fetch('https://tmpfiles.org/api/v1/upload', {
+            method: 'POST',
+            body: form,
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+            signal: AbortSignal.timeout(25000)
+        });
+        const data = await res.json();
+        if (data?.data?.url) {
+            const directUrl = data.data.url
+                .replace('http://', 'https://')
+                .replace('tmpfiles.org/', 'tmpfiles.org/dl/');
+            return { url: directUrl, host: 'Tmpfiles' };
+        }
+    } catch {}
+
+    // 4. Litterbox (72h)
+    try {
+        const form = new FormData();
+        form.append('reqtype', 'fileupload');
+        form.append('time', '72h');
+        form.append('fileToUpload', blob, fileName);
+        const res = await fetch('https://litterbox.catbox.moe/resources/internals/api.php', {
+            method: 'POST',
+            body: form,
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+            signal: AbortSignal.timeout(25000)
+        });
+        const text = (await res.text()).trim();
+        if (res.ok && text.startsWith('http')) return { url: text, host: 'Litterbox' };
+    } catch {}
+
+    // 5. ImgBB (Images only, requires IMGBB_API_KEY)
     if (isImage && IMGBB_KEY) {
         try {
             const form = new FormData();
