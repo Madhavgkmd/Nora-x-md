@@ -4,7 +4,7 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 module.exports = [
     // ==========================================
-    // 📸 1. INSTAGRAM DOWNLOADER (With 3 Retries)
+    // 📸 1. INSTAGRAM DOWNLOADER (Fixed Video Detection + Retries)
     // ==========================================
     {
         command: 'ig',
@@ -23,7 +23,9 @@ module.exports = [
                 }
             }
 
-            if (!query || !query.includes('instagram.com')) return reply('⚠️ *Provide a valid Instagram Reel or Post URL!*');
+            if (!query || !query.includes('instagram.com')) {
+                return reply('⚠️ *Provide a valid Instagram Reel or Post URL!*');
+            }
 
             await sock.sendMessage(from, { react: { text: '🔍', key: msg.key } });
 
@@ -42,24 +44,32 @@ module.exports = [
                     }
                 }
 
-                if (!data || !data.status || !data.result || data.result.length === 0) {
+                const rawList = Array.isArray(data?.result) ? data.result : (data?.result ? [data.result] : []);
+                const mediaList = rawList
+                    .map((item) => (typeof item === 'string' ? item : (item?.url || item?.download_link || item?.video || item?.image)))
+                    .filter((u) => typeof u === 'string' && u.startsWith('http'));
+
+                if (!data?.status || mediaList.length === 0) {
                     throw new Error('Could not find any media. Make sure the account is public.');
                 }
 
-                const mediaList = data.result;
-                const totalMedia = mediaList.length;
                 const instaCaption = `*◈ ɴᴏʀᴀ ɪɴsᴛᴀ ᴅᴏᴡɴʟᴏᴀᴅᴇʀ*\n*⚡ ʜᴅ ᴅᴏᴡɴʟᴏᴀᴅ ✓*`;
+                let sentCount = 0;
 
-                for (let i = 0; i < totalMedia; i++) {
+                for (let i = 0; i < mediaList.length; i++) {
+                    const mediaUrl = mediaList[i];
                     let res;
 
                     for (let attempt = 1; attempt <= 3; attempt++) {
                         try {
-                            res = await axios.get(mediaList[i], {
+                            res = await axios.get(mediaUrl, {
                                 responseType: 'arraybuffer',
                                 timeout: 120000,
                                 maxContentLength: 500 * 1024 * 1024,
-                                headers: { 'User-Agent': 'Mozilla/5.0', 'Referer': 'https://www.instagram.com/' }
+                                headers: {
+                                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                                    'Referer': 'https://www.instagram.com/'
+                                }
                             });
                             break;
                         } catch (err) {
@@ -68,13 +78,17 @@ module.exports = [
                         }
                     }
 
-                    try {
-                        if (res && res.status === 200 && res.data) {
-                            const mediaBuffer = Buffer.from(res.data);
-                            const sizeInMB = mediaBuffer.length / (1024 * 1024);
-                            const contentType = res.headers['content-type'] || '';
+                    if (res && res.status === 200 && res.data) {
+                        const mediaBuffer = Buffer.from(res.data);
+                        const sizeInMB = mediaBuffer.length / (1024 * 1024);
+                        const contentType = (res.headers['content-type'] || '').toLowerCase();
 
-                            if (contentType.includes('video')) {
+                        // Detect video via Content-Type, URL, or MP4 magic bytes ("ftyp")
+                        const isMp4Magic = mediaBuffer.length > 12 && mediaBuffer.subarray(4, 8).toString('utf8') === 'ftyp';
+                        const isVideo = contentType.includes('video') || /\.mp4(\?|$)/i.test(mediaUrl) || isMp4Magic;
+
+                        try {
+                            if (isVideo) {
                                 if (sizeInMB > 50) {
                                     await sock.sendMessage(from, {
                                         document: mediaBuffer,
@@ -83,16 +97,32 @@ module.exports = [
                                         caption: `📄 *sᴇɴᴛ ᴀs ᴅᴏᴄᴜᴍᴇɴᴛ (${sizeInMB.toFixed(1)}ᴍʙ)*\n\n` + instaCaption + (footerText || '')
                                     }, { quoted: msg });
                                 } else {
-                                    await sock.sendMessage(from, { video: mediaBuffer, caption: instaCaption + (footerText || '') }, { quoted: msg });
+                                    await sock.sendMessage(from, {
+                                        video: mediaBuffer,
+                                        mimetype: 'video/mp4',
+                                        caption: instaCaption + (footerText || '')
+                                    }, { quoted: msg });
                                 }
                             } else {
-                                await sock.sendMessage(from, { image: mediaBuffer, caption: instaCaption + (footerText || '') }, { quoted: msg });
+                                await sock.sendMessage(from, {
+                                    image: mediaBuffer,
+                                    caption: instaCaption + (footerText || '')
+                                }, { quoted: msg });
                             }
+                            sentCount++;
+                        } catch (sendErr) {
+                            console.error(`❌ [IG SEND ERROR #${i + 1}]:`, sendErr.message);
                         }
-                    } catch {}
+                    }
                 }
+
+                if (sentCount === 0) {
+                    throw new Error('Media downloaded but failed to send to WhatsApp.');
+                }
+
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
             } catch (e) {
+                console.error('❌ [IG ERROR]:', e.message);
                 await sock.sendMessage(from, { react: { text: '❌', key: msg.key } });
                 await sock.sendMessage(from, { text: `❌ *ꜰᴀɪʟᴇᴅ:* ${e.message}` + (footerText || '') }, { quoted: msg });
             }
@@ -174,6 +204,7 @@ module.exports = [
                 } else {
                     await sock.sendMessage(from, {
                         video: mediaBuffer,
+                        mimetype: 'video/mp4',
                         caption: fbCaption + (footerText || '')
                     }, { quoted: msg });
                 }
@@ -245,7 +276,11 @@ module.exports = [
                                     caption: `📄 *sᴇɴᴛ ᴀs ᴅᴏᴄᴜᴍᴇɴᴛ (${sizeInMB.toFixed(1)}ᴍʙ)*\n\n` + pinCaption + (footerText || '')
                                 }, { quoted: msg });
                             } else {
-                                await sock.sendMessage(from, { video: mediaBuffer, caption: pinCaption + (footerText || '') }, { quoted: msg });
+                                await sock.sendMessage(from, {
+                                    video: mediaBuffer,
+                                    mimetype: 'video/mp4',
+                                    caption: pinCaption + (footerText || '')
+                                }, { quoted: msg });
                             }
                         } else {
                             await sock.sendMessage(from, { image: mediaBuffer, caption: pinCaption + (footerText || '') }, { quoted: msg });
@@ -266,7 +301,7 @@ module.exports = [
                     throw new Error('No Pinterest images found for that query.');
                 }
 
-                const picked = list.sort(() => 0.5 - Math.random()).slice(0, 5); // Pick 5 random images
+                const picked = list.sort(() => 0.5 - Math.random()).slice(0, 5);
                 for (let i = 0; i < picked.length; i++) {
                     await sock.sendMessage(from, {
                         image: { url: picked[i].image_url },
