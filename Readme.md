@@ -83,7 +83,7 @@
 
 <br />
 
-1. **Open the Portal:** Visit [nora-pairing-site.onrender.com](https://nora-pairing-site.onrender.com/).
+1. **Open the Portal:** Visit [nora-pairing-site.onrender.com](https://nora-pairing-site-62x1.onrender.com/#pair).
 2. **Enter Your Number:** Type your full WhatsApp number with country code (e.g., `919876543210`).
 3. **Request Code:** Wait a few seconds for your 8-digit pairing code to generate.
 4. **Link Device:** On WhatsApp, go to `Settings` → `Linked Devices` → `Link a Device` → `Link with Phone Number` and enter the code.
