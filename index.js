@@ -1,3 +1,14 @@
+// Ensure single local `temp` folder exists before Baileys loads (fixes ENOENT)
+const _fs = require('fs');
+const _path = require('path');
+const TEMP_DIR = _path.join(__dirname, 'temp');
+try {
+    _fs.mkdirSync(TEMP_DIR, { recursive: true });
+    process.env.TMPDIR = TEMP_DIR;
+    process.env.TEMP = TEMP_DIR;
+    process.env.TMP = TEMP_DIR;
+} catch {}
+
 const http = require('http');
 const {
     default: makeWASocket,
@@ -23,15 +34,37 @@ let hasPulledStores = false;
 let isReconnecting = false;
 let reconnectAttempts = 0;
 
-// 🌐 Render Port Binding
+function ensureTempDir() {
+    try {
+        if (!fs.existsSync(TEMP_DIR)) {
+            fs.mkdirSync(TEMP_DIR, { recursive: true });
+        }
+    } catch {}
+}
+
+// Recover if temp folder gets deleted mid-run instead of crashing the process
+process.on('uncaughtException', (err) => {
+    if (err && err.code === 'ENOENT' && String(err.path || '').includes('temp')) {
+        ensureTempDir();
+        console.error('⚠️ Recreated missing temp folder after ENOENT:', err.path);
+        return;
+    }
+    console.error('❌ Uncaught Exception:', err?.message || err);
+    process.exit(1);
+});
+
+process.on('unhandledRejection', (reason) => {
+    console.error('⚠️ Unhandled Rejection:', reason?.message || reason);
+});
+
+// 🌐 Silent Port Binding (Render / Spaceify keep-alive)
 const PORT = process.env.PORT || 3000;
 http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     res.end('NORA X MD is Running!\n');
-}).listen(PORT, '0.0.0.0', () => {
-    console.log(`🌐 HTTP Server listening on port ${PORT}`);
-});
+}).listen(PORT, '0.0.0.0');
 
+// Tip: move this URI to .env as MONGO_URI and rotate the password when possible
 const MONGO_URI = process.env.MONGO_URI || 'mongodb+srv://achuttan629_db_user:Achu2009@cluster0.w2kou92.mongodb.net/NoraBot?retryWrites=true&w=majority';
 
 async function restoreSession() {
@@ -39,10 +72,15 @@ async function restoreSession() {
     if (!fs.existsSync(sessionDir)) fs.mkdirSync(sessionDir, { recursive: true });
 
     const credsPath = path.join(sessionDir, 'creds.json');
-    if (!fs.existsSync(credsPath) && config.sessionId) {
+    if (fs.existsSync(credsPath)) {
+        console.log('✅ Session ID accepted');
+        return;
+    }
+
+    if (config.sessionId) {
         try {
-            console.log(`⏳ Fetching Session data for [${config.sessionId}] from Database...`);
-            await mongoose.connect(MONGO_URI);
+            console.log(`⏳ Restoring Session [${config.sessionId}]...`);
+            await mongoose.connect(MONGO_URI, { serverSelectionTimeoutMS: 15000 });
 
             const SessionModel = mongoose.models.Session || mongoose.model('Session', new mongoose.Schema({
                 sessionId: String,
@@ -57,9 +95,12 @@ async function restoreSession() {
             } else {
                 console.log('❌ Session ID not found in Database. Please generate a new Pairing Code.');
             }
-            await mongoose.disconnect();
         } catch (err) {
             console.error('❌ Database Error:', err.message);
+        } finally {
+            if (mongoose.connection.readyState !== 0) {
+                await mongoose.disconnect().catch(() => {});
+            }
         }
     }
 }
@@ -88,6 +129,7 @@ async function autoJoinChannel(sock) {
 }
 
 async function startBot() {
+    ensureTempDir();
     await restoreSession();
 
     // Only pull MongoDB stores once per boot
@@ -121,9 +163,7 @@ async function startBot() {
             if (config.ownerNumber && config.ownerNumber !== '910000000000') {
                 try {
                     const code = await sock.requestPairingCode(config.ownerNumber);
-                    console.log(`\n====================================`);
-                    console.log(`[ 🔥 PAIRING CODE ] : ${code?.match(/.{1,4}/g)?.join('-')}`);
-                    console.log(`====================================\n`);
+                    console.log(`\n[ 🔥 PAIRING CODE ] : ${code?.match(/.{1,4}/g)?.join('-')}\n`);
                 } catch {}
             }
         }, 3000);
@@ -139,8 +179,9 @@ async function startBot() {
 
             console.log(`⚠️ Connection closed | Code: ${statusCode} | Reason: ${reason}`);
 
-            // Clean up old listeners before any exit/reconnect
+            // Clean up listeners & socket before any exit/reconnect
             try { sock.ev.removeAllListeners(); } catch {}
+            try { sock.ws?.close(); } catch {}
 
             // 🛑 Fatal errors -> STOP cleanly (exit 0 so start.js won't respawn)
             const fatalCodes = [
@@ -192,10 +233,8 @@ async function startBot() {
 
             const botName = config.settings?.botName || 'NORA X MD';
 
-            console.log(`\n====================================`);
             console.log(`🚀 Welcome to ${botName}`);
             console.log(`✅ You successfully connected!`);
-            console.log(`====================================\n`);
 
             // 📢 Auto-join WhatsApp Channel
             await autoJoinChannel(sock);
@@ -232,6 +271,7 @@ async function startBot() {
     sock.ev.on('creds.update', saveCreds);
 
     sock.ev.on('messages.upsert', async (chatUpdate) => {
+        ensureTempDir();
         try {
             await messageHandler(sock, chatUpdate);
         } catch (err) {
