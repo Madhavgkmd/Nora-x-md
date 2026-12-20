@@ -88,11 +88,11 @@ async function fetchWithRetry(url, timeout = 45000, retries = MAX_RETRIES) {
     }
 }
 
-// Strict Uploader Order: Catbox -> Uguu -> ImgBB
+// Strict Uploader Order: Catbox -> Uguu -> Tmpfiles -> Litterbox -> ImgBB
 async function uploadBufferMultiHost(buffer, fileName = `nora_${Date.now()}.jpg`) {
     const blob = new Blob([buffer], { type: 'image/jpeg' });
 
-    // 1. Catbox
+    // 1. Catbox (Permanent)
     try {
         const form = new FormData();
         form.append('reqtype', 'fileupload');
@@ -101,7 +101,7 @@ async function uploadBufferMultiHost(buffer, fileName = `nora_${Date.now()}.jpg`
             method: 'POST',
             body: form,
             headers: { 'User-Agent': 'Mozilla/5.0' },
-            signal: AbortSignal.timeout(20000)
+            signal: AbortSignal.timeout(25000)
         });
         const text = (await res.text()).trim();
         if (res.ok && text.startsWith('http')) return text;
@@ -115,13 +115,47 @@ async function uploadBufferMultiHost(buffer, fileName = `nora_${Date.now()}.jpg`
             method: 'POST',
             body: form,
             headers: { 'User-Agent': 'Mozilla/5.0' },
-            signal: AbortSignal.timeout(20000)
+            signal: AbortSignal.timeout(25000)
         });
         const data = await res.json();
         if (data?.success && data?.files?.[0]?.url) return data.files[0].url;
     } catch {}
 
-    // 3. ImgBB (requires IMGBB_API_KEY)
+    // 3. Tmpfiles (Direct Link)
+    try {
+        const form = new FormData();
+        form.append('file', blob, fileName);
+        const res = await fetch('https://tmpfiles.org/api/v1/upload', {
+            method: 'POST',
+            body: form,
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+            signal: AbortSignal.timeout(25000)
+        });
+        const data = await res.json();
+        if (data?.data?.url) {
+            return data.data.url
+                .replace('http://', 'https://')
+                .replace('tmpfiles.org/', 'tmpfiles.org/dl/');
+        }
+    } catch {}
+
+    // 4. Litterbox (72h)
+    try {
+        const form = new FormData();
+        form.append('reqtype', 'fileupload');
+        form.append('time', '72h');
+        form.append('fileToUpload', blob, fileName);
+        const res = await fetch('https://litterbox.catbox.moe/resources/internals/api.php', {
+            method: 'POST',
+            body: form,
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+            signal: AbortSignal.timeout(25000)
+        });
+        const text = (await res.text()).trim();
+        if (res.ok && text.startsWith('http')) return text;
+    } catch {}
+
+    // 5. ImgBB (requires IMGBB_API_KEY)
     if (IMGBB_KEY) {
         try {
             const form = new FormData();
@@ -273,7 +307,6 @@ module.exports = [
                         60000
                     );
                 } else {
-                    // Parallel search: pick the highest confidence result
                     const parallelLangs = ['eng', 'eng+mal', 'eng+hin'];
                     const settled = await Promise.allSettled(
                         parallelLangs.map(async (lang) => {
