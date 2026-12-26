@@ -1,10 +1,156 @@
 const axios = require('axios');
+const https = require('https');
+const fs = require('fs');
+const fsp = fs.promises;
+const os = require('os');
+const path = require('path');
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+const ipv4Agent = new https.Agent({ family: 4, keepAlive: false });
+const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
+const MAX_MEDIA_BYTES = 1024 * 1024 * 1024; // 1 GB max cap
+const DOC_THRESHOLD_MB = 60;                // <= 60 MB video, > 60 MB document
+
+function extractFbUrl(text = '') {
+    const match = String(text).match(/https?:\/\/(?:[\w-]+\.)?(?:facebook\.com|fb\.watch|fb\.gg)\/[^\s<>'"]+/i);
+    return match ? match[0].replace(/[)\]\.,!?>]+$/, '') : '';
+}
+
+function extractFbVideoUrls(data) {
+    const candidates = [];
+    const seen = new Set();
+
+    const addUrl = (u, priority = 1) => {
+        if (typeof u !== 'string') return;
+        const clean = u.trim();
+        if (!/^https?:\/\//i.test(clean) || seen.has(clean)) return;
+        seen.add(clean);
+        candidates.push({ url: clean, priority });
+    };
+
+    const scan = (node, depth = 0) => {
+        if (!node || depth > 4) return;
+        if (typeof node === 'string') {
+            addUrl(node, 1);
+            return;
+        }
+        if (Array.isArray(node)) {
+            for (const item of node) {
+                if (typeof item === 'string') {
+                    addUrl(item, 1);
+                } else if (item && typeof item === 'object') {
+                    const q = String(item.quality || item.resolution || item.label || item.type || '').toLowerCase();
+                    const prio = /1080|hd|high/.test(q) ? 3 : (/720/.test(q) ? 2 : 1);
+                    addUrl(item.hd || item.hd_url || item.high, 3);
+                    addUrl(item.url || item.download || item.download_url || item.download_link || item.video || item.video_url || item.link, prio);
+                    addUrl(item.sd || item.sd_url || item.low, 0);
+                }
+            }
+            return;
+        }
+        if (typeof node === 'object') {
+            addUrl(node.hd || node.hd_url || node.HD || node.high, 3);
+            addUrl(node.video || node.video_url || node.download || node.download_url || node.download_link || node.url || node.link, 2);
+            addUrl(node.sd || node.sd_url || node.SD || node.low, 1);
+
+            for (const key of ['result', 'data', 'videos', 'media', 'links', 'formats', 'downloads']) {
+                if (node[key]) scan(node[key], depth + 1);
+            }
+        }
+    };
+
+    scan(data);
+    return candidates.sort((a, b) => b.priority - a.priority).map((c) => c.url);
+}
+
+// Streams remote media directly to /tmp (uses almost 0 MB RAM -> prevents 256 MiB SIGKILL)
+async function downloadStreamToTemp(url, referer = '', maxBytes = MAX_MEDIA_BYTES) {
+    const headerVariants = referer
+        ? [
+            { 'User-Agent': CHROME_UA, 'Accept': '*/*' },
+            { 'User-Agent': CHROME_UA, 'Accept': '*/*', 'Referer': referer }
+        ]
+        : [{ 'User-Agent': CHROME_UA, 'Accept': '*/*' }];
+
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        const tempPath = path.join(os.tmpdir(), `nora_dl_${Date.now()}_${Math.floor(Math.random() * 10000)}.bin`);
+        const headers = headerVariants[(attempt - 1) % headerVariants.length];
+
+        try {
+            const res = await axios.get(url, {
+                responseType: 'stream',
+                timeout: 45000,
+                maxRedirects: 10,
+                httpsAgent: ipv4Agent,
+                headers
+            });
+
+            const contentType = String(res.headers['content-type'] || '').toLowerCase();
+            if (contentType.includes('text/html') || contentType.includes('application/json')) {
+                res.data.destroy();
+                throw new Error(`Invalid media response (${contentType})`);
+            }
+
+            const writer = fs.createWriteStream(tempPath);
+            let total = 0;
+            let firstChunk = null;
+
+            const result = await new Promise((resolve, reject) => {
+                let settled = false;
+                const fail = (err) => {
+                    if (settled) return;
+                    settled = true;
+                    if (!res.data.destroyed) res.data.destroy();
+                    writer.destroy();
+                    fsp.unlink(tempPath).catch(() => {});
+                    reject(err);
+                };
+
+                res.data.on('data', (chunk) => {
+                    if (!firstChunk) firstChunk = chunk.subarray(0, 16);
+                    total += chunk.length;
+                    if (total > maxBytes) {
+                        fail(new Error(`File exceeds 1 GB limit (${(total / (1024 * 1024)).toFixed(1)} MB)`));
+                    }
+                });
+
+                res.data.on('error', fail);
+                writer.on('error', (err) => {
+                    if (err?.code === 'ENOSPC' || /ENOSPC/i.test(String(err?.message || ''))) {
+                        return fail(new Error('Server disk space is full for this file size.'));
+                    }
+                    fail(err);
+                });
+                writer.on('finish', () => {
+                    if (settled) return;
+                    settled = true;
+                    if (total < 4096) {
+                        fsp.unlink(tempPath).catch(() => {});
+                        return reject(new Error('Downloaded file too small'));
+                    }
+                    const isMp4Magic = firstChunk && firstChunk.length >= 8 && firstChunk.subarray(4, 8).toString('utf8') === 'ftyp';
+                    resolve({ tempPath, size: total, contentType, isMp4Magic });
+                });
+
+                res.data.pipe(writer);
+            });
+
+            return result;
+        } catch (err) {
+            lastErr = err;
+            await fsp.unlink(tempPath).catch(() => {});
+            const msgStr = String(err?.message || '');
+            if (/exceeds 1 GB|disk space is full/i.test(msgStr)) throw err;
+            if (attempt < 3) await sleep(1500);
+        }
+    }
+    throw lastErr || new Error('Failed to download media');
+}
 
 module.exports = [
     // ==========================================
-    // 📸 1. INSTAGRAM DOWNLOADER (Fixed Video Detection + Retries)
+    // 📸 1. INSTAGRAM DOWNLOADER (RAM-Safe Streaming)
     // ==========================================
     {
         command: 'ig',
@@ -27,7 +173,7 @@ module.exports = [
                 return reply('⚠️ *Provide a valid Instagram Reel or Post URL!*');
             }
 
-            await sock.sendMessage(from, { react: { text: '🔍', key: msg.key } });
+            await sock.sendMessage(from, { react: { text: '🔍', key: msg.key } }).catch(() => {});
 
             try {
                 const apiURL = `https://kiraxmd-api.onrender.com/api/insta?url=${encodeURIComponent(query)}`;
@@ -35,7 +181,7 @@ module.exports = [
 
                 for (let i = 1; i <= 3; i++) {
                     try {
-                        const response = await axios.get(apiURL, { timeout: 30000 });
+                        const response = await axios.get(apiURL, { timeout: 30000, httpsAgent: ipv4Agent });
                         data = response.data;
                         break;
                     } catch (err) {
@@ -58,61 +204,40 @@ module.exports = [
 
                 for (let i = 0; i < mediaList.length; i++) {
                     const mediaUrl = mediaList[i];
-                    let res;
+                    let tempPath = null;
 
-                    for (let attempt = 1; attempt <= 3; attempt++) {
-                        try {
-                            res = await axios.get(mediaUrl, {
-                                responseType: 'arraybuffer',
-                                timeout: 120000,
-                                maxContentLength: 500 * 1024 * 1024,
-                                headers: {
-                                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                                    'Referer': 'https://www.instagram.com/'
-                                }
-                            });
-                            break;
-                        } catch (err) {
-                            if (attempt === 3) throw err;
-                            await sleep(1500);
-                        }
-                    }
+                    try {
+                        const dl = await downloadStreamToTemp(mediaUrl, 'https://www.instagram.com/');
+                        tempPath = dl.tempPath;
+                        const sizeInMB = dl.size / (1024 * 1024);
+                        const isVideo = dl.contentType.includes('video') || /\.mp4(\?|$)/i.test(mediaUrl) || dl.isMp4Magic;
 
-                    if (res && res.status === 200 && res.data) {
-                        const mediaBuffer = Buffer.from(res.data);
-                        const sizeInMB = mediaBuffer.length / (1024 * 1024);
-                        const contentType = (res.headers['content-type'] || '').toLowerCase();
-
-                        // Detect video via Content-Type, URL, or MP4 magic bytes ("ftyp")
-                        const isMp4Magic = mediaBuffer.length > 12 && mediaBuffer.subarray(4, 8).toString('utf8') === 'ftyp';
-                        const isVideo = contentType.includes('video') || /\.mp4(\?|$)/i.test(mediaUrl) || isMp4Magic;
-
-                        try {
-                            if (isVideo) {
-                                if (sizeInMB > 50) {
-                                    await sock.sendMessage(from, {
-                                        document: mediaBuffer,
-                                        mimetype: 'video/mp4',
-                                        fileName: `IG_Video_${i + 1}.mp4`,
-                                        caption: `📄 *sᴇɴᴛ ᴀs ᴅᴏᴄᴜᴍᴇɴᴛ (${sizeInMB.toFixed(1)}ᴍʙ)*\n\n` + instaCaption + (footerText || '')
-                                    }, { quoted: msg });
-                                } else {
-                                    await sock.sendMessage(from, {
-                                        video: mediaBuffer,
-                                        mimetype: 'video/mp4',
-                                        caption: instaCaption + (footerText || '')
-                                    }, { quoted: msg });
-                                }
+                        if (isVideo) {
+                            if (sizeInMB > DOC_THRESHOLD_MB) {
+                                await sock.sendMessage(from, {
+                                    document: { url: tempPath },
+                                    mimetype: 'video/mp4',
+                                    fileName: `IG_Video_${i + 1}.mp4`,
+                                    caption: `📄 *sᴇɴᴛ ᴀs ᴅᴏᴄᴜᴍᴇɴᴛ (${sizeInMB.toFixed(1)}ᴍʙ)*\n\n` + instaCaption + (footerText || '')
+                                }, { quoted: msg });
                             } else {
                                 await sock.sendMessage(from, {
-                                    image: mediaBuffer,
+                                    video: { url: tempPath },
+                                    mimetype: 'video/mp4',
                                     caption: instaCaption + (footerText || '')
                                 }, { quoted: msg });
                             }
-                            sentCount++;
-                        } catch (sendErr) {
-                            console.error(`❌ [IG SEND ERROR #${i + 1}]:`, sendErr.message);
+                        } else {
+                            await sock.sendMessage(from, {
+                                image: { url: tempPath },
+                                caption: instaCaption + (footerText || '')
+                            }, { quoted: msg });
                         }
+                        sentCount++;
+                    } catch (sendErr) {
+                        console.error(`❌ [IG SEND ERROR #${i + 1}]:`, sendErr.message);
+                    } finally {
+                        if (tempPath) await fsp.unlink(tempPath).catch(() => {});
                     }
                 }
 
@@ -120,17 +245,17 @@ module.exports = [
                     throw new Error('Media downloaded but failed to send to WhatsApp.');
                 }
 
-                await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
+                await sock.sendMessage(from, { react: { text: '✅', key: msg.key } }).catch(() => {});
             } catch (e) {
                 console.error('❌ [IG ERROR]:', e.message);
-                await sock.sendMessage(from, { react: { text: '❌', key: msg.key } });
+                await sock.sendMessage(from, { react: { text: '❌', key: msg.key } }).catch(() => {});
                 await sock.sendMessage(from, { text: `❌ *ꜰᴀɪʟᴇᴅ:* ${e.message}` + (footerText || '') }, { quoted: msg });
             }
         }
     },
 
     // ==========================================
-    // 📘 2. FACEBOOK DOWNLOADER (3 Retries, No Logs/Status)
+    // 📘 2. FACEBOOK DOWNLOADER (RAM-Safe /tmp Streaming)
     // ==========================================
     {
         command: 'fb',
@@ -138,84 +263,92 @@ module.exports = [
         category: 'downloader',
         async execute(sock, msg, args, { reply, footerText }) {
             const from = msg.key.remoteJid;
-            let query = args.join(' ').trim();
+            const quotedMsg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+            const quotedText = quotedMsg?.conversation || quotedMsg?.extendedTextMessage?.text || quotedMsg?.imageMessage?.caption || quotedMsg?.videoMessage?.caption || '';
+
+            const query = extractFbUrl(args.join(' ').trim()) || extractFbUrl(quotedText);
 
             if (!query) {
-                const quotedMsg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-                if (quotedMsg) {
-                    query = quotedMsg.conversation || quotedMsg.extendedTextMessage?.text || '';
-                    const match = query.match(/https?:\/\/(www\.)?(facebook\.com|fb\.watch|fb\.gg)\/[^\s]+/);
-                    if (match) query = match[0];
-                }
-            }
-
-            if (!query || (!query.includes('fb') && !query.includes('facebook'))) {
                 return reply('⚠️ *Provide a valid Facebook Video URL!*');
             }
 
+            await sock.sendMessage(from, { react: { text: '🔍', key: msg.key } }).catch(() => {});
+
+            let tempPath = null;
             try {
                 const apiURL = `https://kiraxmd-api.onrender.com/api/fb?url=${encodeURIComponent(query)}`;
                 let data;
 
                 for (let i = 1; i <= 3; i++) {
                     try {
-                        const response = await axios.get(apiURL, { timeout: 30000 });
+                        const response = await axios.get(apiURL, {
+                            timeout: 45000,
+                            httpsAgent: ipv4Agent,
+                            headers: { 'User-Agent': CHROME_UA }
+                        });
                         if (response.data?.status && response.data?.result) {
                             data = response.data;
                             break;
                         }
-                        throw new Error('Invalid API response');
+                        throw new Error(response.data?.error || 'Invalid API response');
                     } catch (err) {
-                        if (i === 3) throw new Error('Could not fetch the Facebook video. Ensure the post is public.');
-                        await sleep(1000);
-                    }
-                }
-
-                const downloadUrl = data.result.hd || data.result.video || data.result.sd;
-                if (!downloadUrl) throw new Error('Video download link not found.');
-
-                let res;
-                for (let attempt = 1; attempt <= 3; attempt++) {
-                    try {
-                        res = await axios.get(downloadUrl, {
-                            responseType: 'arraybuffer',
-                            timeout: 180000,
-                            headers: { 'User-Agent': 'Mozilla/5.0', 'Referer': 'https://www.facebook.com/' }
-                        });
-                        if (res.status === 200 && res.data) break;
-                        throw new Error('Empty media response');
-                    } catch (err) {
-                        if (attempt === 3) throw err;
+                        if (i === 3) throw new Error(err?.response?.data?.error || err.message || 'Could not fetch the Facebook video.');
                         await sleep(1500);
                     }
                 }
 
-                const fbCaption = `*◈ ɴᴏʀᴀ ꜰʙ ᴅᴏᴡɴʟᴏᴀᴅᴇʀ*\n*⚡ ʜᴅ ᴅᴏᴡɴʟᴏᴀᴅ ✓*`;
-                const mediaBuffer = Buffer.from(res.data);
-                const sizeInMB = mediaBuffer.length / (1024 * 1024);
+                const videoUrls = extractFbVideoUrls(data);
+                if (!videoUrls.length) {
+                    throw new Error('Video download link not found. Make sure the post is public.');
+                }
 
-                if (sizeInMB > 50) {
+                let downloaded = null;
+                let lastDlErr = null;
+                for (const videoUrl of videoUrls) {
+                    try {
+                        downloaded = await downloadStreamToTemp(videoUrl, 'https://www.facebook.com/');
+                        if (downloaded) break;
+                    } catch (err) {
+                        lastDlErr = err;
+                    }
+                }
+
+                if (!downloaded) {
+                    throw lastDlErr || new Error('Failed to download Facebook video.');
+                }
+
+                tempPath = downloaded.tempPath;
+                const fbCaption = `*◈ ɴᴏʀᴀ ꜰʙ ᴅᴏᴡɴʟᴏᴀᴅᴇʀ*\n*⚡ ʜᴅ ᴅᴏᴡɴʟᴏᴀᴅ ✓*`;
+                const sizeInMB = downloaded.size / (1024 * 1024);
+
+                if (sizeInMB > DOC_THRESHOLD_MB) {
                     await sock.sendMessage(from, {
-                        document: mediaBuffer,
+                        document: { url: tempPath },
                         mimetype: 'video/mp4',
                         fileName: 'FB_Video.mp4',
                         caption: `📄 *sᴇɴᴛ ᴀs ᴅᴏᴄᴜᴍᴇɴᴛ (${sizeInMB.toFixed(1)}ᴍʙ)*\n\n` + fbCaption + (footerText || '')
                     }, { quoted: msg });
                 } else {
                     await sock.sendMessage(from, {
-                        video: mediaBuffer,
+                        video: { url: tempPath },
                         mimetype: 'video/mp4',
                         caption: fbCaption + (footerText || '')
                     }, { quoted: msg });
                 }
+
+                await sock.sendMessage(from, { react: { text: '✅', key: msg.key } }).catch(() => {});
             } catch (e) {
+                console.error('❌ [FB ERROR]:', e.message);
+                await sock.sendMessage(from, { react: { text: '❌', key: msg.key } }).catch(() => {});
                 await sock.sendMessage(from, { text: `❌ *ꜰᴀɪʟᴇᴅ:* ${e.message}` + (footerText || '') }, { quoted: msg });
+            } finally {
+                if (tempPath) await fsp.unlink(tempPath).catch(() => {});
             }
         }
     },
 
     // ==========================================
-    // 📌 3. PINTEREST DOWNLOADER & SEARCH
+    // 📌 3. PINTEREST DOWNLOADER & SEARCH (RAM-Safe)
     // ==========================================
     {
         command: 'pinterest',
@@ -240,60 +373,51 @@ module.exports = [
                 );
             }
 
-            await sock.sendMessage(from, { react: { text: '🔍', key: msg.key } });
+            await sock.sendMessage(from, { react: { text: '🔍', key: msg.key } }).catch(() => {});
 
+            let tempPath = null;
             try {
                 const urlMatch = query.match(/https?:\/\/(www\.)?(pinterest\.com|pin\.it)\/[^\s]+/i);
 
-                // 1️⃣ Link ആണെങ്കിൽ Direct Pinterest Download
                 if (urlMatch) {
                     const pinUrl = urlMatch[0];
                     const apiURL = `https://kiraxmd-api.onrender.com/api/pinterest?url=${encodeURIComponent(pinUrl)}`;
-                    const { data } = await axios.get(apiURL, { timeout: 30000 });
+                    const { data } = await axios.get(apiURL, { timeout: 30000, httpsAgent: ipv4Agent });
 
                     const downloadUrl = data?.url || data?.result?.url || data?.result?.video || data?.result?.image;
                     if (!downloadUrl) throw new Error('Could not fetch the Pinterest media.');
 
                     const pinCaption = `*◈ ɴᴏʀᴀ ᴘɪɴᴛᴇʀᴇsᴛ ᴍᴇᴅɪᴀ*\n*⚡ ʜᴅ ᴅᴏᴡɴʟᴏᴀᴅ ✓*`;
+                    const dl = await downloadStreamToTemp(downloadUrl, 'https://www.pinterest.com/');
+                    tempPath = dl.tempPath;
+                    const sizeInMB = dl.size / (1024 * 1024);
+                    const isVideo = dl.contentType.includes('video') || downloadUrl.includes('.mp4') || dl.isMp4Magic;
 
-                    const res = await axios.get(downloadUrl, {
-                        responseType: 'arraybuffer',
-                        timeout: 120000,
-                        headers: { 'User-Agent': 'Mozilla/5.0', 'Referer': 'https://www.pinterest.com/' }
-                    });
-
-                    if (res.status === 200 && res.data) {
-                        const mediaBuffer = Buffer.from(res.data);
-                        const sizeInMB = mediaBuffer.length / (1024 * 1024);
-                        const contentType = res.headers['content-type'] || '';
-
-                        if (contentType.includes('video') || downloadUrl.includes('.mp4')) {
-                            if (sizeInMB > 50) {
-                                await sock.sendMessage(from, {
-                                    document: mediaBuffer,
-                                    mimetype: 'video/mp4',
-                                    fileName: 'Pinterest_Video.mp4',
-                                    caption: `📄 *sᴇɴᴛ ᴀs ᴅᴏᴄᴜᴍᴇɴᴛ (${sizeInMB.toFixed(1)}ᴍʙ)*\n\n` + pinCaption + (footerText || '')
-                                }, { quoted: msg });
-                            } else {
-                                await sock.sendMessage(from, {
-                                    video: mediaBuffer,
-                                    mimetype: 'video/mp4',
-                                    caption: pinCaption + (footerText || '')
-                                }, { quoted: msg });
-                            }
+                    if (isVideo) {
+                        if (sizeInMB > DOC_THRESHOLD_MB) {
+                            await sock.sendMessage(from, {
+                                document: { url: tempPath },
+                                mimetype: 'video/mp4',
+                                fileName: 'Pinterest_Video.mp4',
+                                caption: `📄 *sᴇɴᴛ ᴀs ᴅᴏᴄᴜᴍᴇɴᴛ (${sizeInMB.toFixed(1)}ᴍʙ)*\n\n` + pinCaption + (footerText || '')
+                            }, { quoted: msg });
                         } else {
-                            await sock.sendMessage(from, { image: mediaBuffer, caption: pinCaption + (footerText || '') }, { quoted: msg });
+                            await sock.sendMessage(from, {
+                                video: { url: tempPath },
+                                mimetype: 'video/mp4',
+                                caption: pinCaption + (footerText || '')
+                            }, { quoted: msg });
                         }
-                        await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
+                    } else {
+                        await sock.sendMessage(from, { image: { url: tempPath }, caption: pinCaption + (footerText || '') }, { quoted: msg });
                     }
+                    await sock.sendMessage(from, { react: { text: '✅', key: msg.key } }).catch(() => {});
                     return;
                 }
 
-                // 2️⃣ Name / Query ആണെങ്കിൽ /api/pinsearch
                 const { data } = await axios.get(
                     `https://kiraxmd-api.onrender.com/api/pinsearch?q=${encodeURIComponent(query)}`,
-                    { timeout: 30000 }
+                    { timeout: 30000, httpsAgent: ipv4Agent }
                 );
 
                 const list = Array.isArray(data?.result) ? data.result.filter(x => x.image_url) : [];
@@ -309,10 +433,12 @@ module.exports = [
                     }, { quoted: msg });
                 }
 
-                await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
+                await sock.sendMessage(from, { react: { text: '✅', key: msg.key } }).catch(() => {});
             } catch (e) {
-                await sock.sendMessage(from, { react: { text: '❌', key: msg.key } });
+                await sock.sendMessage(from, { react: { text: '❌', key: msg.key } }).catch(() => {});
                 await sock.sendMessage(from, { text: `❌ *ꜰᴀɪʟᴇᴅ:* ${e.message}` + (footerText || '') }, { quoted: msg });
+            } finally {
+                if (tempPath) await fsp.unlink(tempPath).catch(() => {});
             }
         }
     }

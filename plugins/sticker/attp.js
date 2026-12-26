@@ -11,9 +11,59 @@ const {
     proto
 } = require('@whiskeysockets/baileys');
 
+let NodeID3 = null;
+try {
+    NodeID3 = require('node-id3');
+} catch {
+    console.warn('⚠️ [STICKER] node-id3 not installed. Audio .take requires node-id3.');
+}
+
 const NORA_FOOTER = '_ᴘᴏᴡᴇʀᴇᴅ ʙʏ ɴᴏʀᴀ_';
+const DEFAULT_OWNER_NAME = 'Madhav';
+const DEFAULT_ALBUM_NAME = 'nora x md';
 const { getSection, saveSection } = require('../../lib/dbSync');
 const CONFIG_PATH = path.join(__dirname, '../../sticker_config.json');
+
+const toSmallCaps = (text) => {
+    const map = {
+        'a': 'ᴀ', 'b': 'ʙ', 'c': 'ᴄ', 'd': 'ᴅ', 'e': 'ᴇ', 'f': 'ꜰ', 'g': 'ɢ', 'h': 'ʜ',
+        'i': 'ɪ', 'j': 'ᴊ', 'k': 'ᴋ', 'l': 'ʟ', 'm': 'ᴍ', 'n': 'ɴ', 'o': 'ᴏ', 'p': 'ᴘ',
+        'q': 'ǫ', 'r': 'ʀ', 's': 'ꜱ', 't': 'ᴛ', 'u': 'ᴜ', 'v': 'ᴠ', 'w': 'ᴡ', 'x': 'x',
+        'y': 'ʏ', 'z': 'ᴢ'
+    };
+    return String(text || '').toLowerCase().split('').map((c) => map[c] || c).join('');
+};
+
+function cleanAudioTitle(name) {
+    return String(name || 'Audio')
+        .replace(/\.mp3$/i, '')
+        .replace(/\s+/g, ' ')
+        .trim() || 'Audio';
+}
+
+function cleanFileName(name) {
+    return cleanAudioTitle(name)
+        .replace(/[\\/:*?"<>|\r\n]+/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 100) || 'Audio';
+}
+
+function writeAudioId3Tags(filePath, { title, artist, album }) {
+    if (!NodeID3) return false;
+    try {
+        const tags = {
+            title: String(title || 'Audio'),
+            artist: String(artist || toSmallCaps(DEFAULT_OWNER_NAME)),
+            album: String(album || toSmallCaps(DEFAULT_ALBUM_NAME)),
+            year: String(new Date().getFullYear())
+        };
+        return NodeID3.update(tags, filePath) || NodeID3.write(tags, filePath);
+    } catch (err) {
+        console.warn('⚠️ [ID3 TAG ERROR]:', err.message);
+        return false;
+    }
+}
 
 // ==========================================
 // 🔧 SOUND STICKER PROTOBUF PATCH (Field 24/25/26 + Wrapper 134)
@@ -284,6 +334,10 @@ function getMedia(msg) {
     if (target.stickerMessage) return { mediaMsg: target.stickerMessage, mediaType: 'sticker', ext: 'webp', kind: 'sticker' };
     if (target.imageMessage) return { mediaMsg: target.imageMessage, mediaType: 'image', ext: 'jpg', kind: 'image' };
     if (target.videoMessage) return { mediaMsg: target.videoMessage, mediaType: 'video', ext: 'mp4', kind: 'video' };
+    if (target.audioMessage) return { mediaMsg: target.audioMessage, mediaType: 'audio', ext: 'mp3', kind: 'audio' };
+    if (target.documentMessage && /audio|mpeg|mp3/i.test(target.documentMessage.mimetype || '')) {
+        return { mediaMsg: target.documentMessage, mediaType: 'document', ext: 'mp3', kind: 'audio' };
+    }
     return null;
 }
 
@@ -315,7 +369,6 @@ function hasAudioStream(filePath) {
     });
 }
 
-// Shared Image/Video -> WebP Buffer converter (with 3-Tier Video Compression < 480 KB)
 async function mediaToWebpBuffer(inputPath, kind, outWebp) {
     if (kind === 'image') {
         return await sharp(inputPath)
@@ -508,7 +561,7 @@ module.exports = [
             const from = msg.key.remoteJid;
             const info = getMedia(msg);
 
-            if (!info) {
+            if (!info || info.kind === 'audio') {
                 return reply(`⚠️ *ʀᴇᴘʟʏ ᴛᴏ ᴀ ꜱᴛɪᴄᴋᴇʀ, ɪᴍᴀɢᴇ, ᴏʀ ᴠɪᴅᴇᴏ ᴡɪᴛʜ ${prefix}gif*`);
             }
 
@@ -665,18 +718,18 @@ module.exports = [
     },
 
     // ==========================================
-    // ✂️ 6. TAKE (Exact Fonts/Gaps Preserved)
+    // ✂️ 6. TAKE (Sticker / Photo / Video EXIF + Audio ID3 Tags)
     // ==========================================
     {
         command: 'take',
-        aliases: ['steal', 'wm'],
+        aliases: ['steal', 'wm', 'audiotake', 'atake'],
         category: 'sticker',
-        async execute(sock, msg, args, { reply, prefix }) {
+        async execute(sock, msg, args, { reply, prefix, activeSettings }) {
             const from = msg.key.remoteJid;
             const info = getMedia(msg);
 
             if (!info) {
-                return reply(`⚠️ *ʀᴇᴘʟʏ ᴛᴏ ᴀ ꜱᴛɪᴄᴋᴇʀ, ᴘʜᴏᴛᴏ, ᴏʀ ᴠɪᴅᴇᴏ ᴡɪᴛʜ ${prefix}take [text]*`);
+                return reply(`⚠️ *ʀᴇᴘʟʏ ᴛᴏ ᴀ ꜱᴛɪᴄᴋᴇʀ, ᴘʜᴏᴛᴏ, ᴠɪᴅᴇᴏ, ᴏʀ ᴀᴜᴅɪᴏ ᴡɪᴛʜ ${prefix}take [text]*`);
             }
 
             await sock.sendMessage(from, { react: { text: '🏷️', key: msg.key } });
@@ -687,8 +740,38 @@ module.exports = [
             try {
                 inputPath = await downloadToTemp(info.mediaMsg, info.mediaType, info.ext);
                 const exactText = getExactRawArgs(msg);
-                const userName = msg.pushName || 'User';
 
+                // 🎵 Audio / MP3 ID3 Tagging
+                if (info.kind === 'audio') {
+                    if (!NodeID3) {
+                        await sock.sendMessage(from, { react: { text: '❌', key: msg.key } });
+                        return reply('⚠️ *`node-id3` not installed! Fix `package.json` and restart.*');
+                    }
+
+                    const parts = exactText.trim() ? exactText.split('|').map((s) => s.trim()) : [];
+                    const title = parts[0] || cleanAudioTitle(info.mediaMsg.fileName || 'Audio');
+                    const artist = parts[1]
+                        ? toSmallCaps(parts[1])
+                        : toSmallCaps(activeSettings?.ownerName || DEFAULT_OWNER_NAME);
+                    const album = parts[2]
+                        ? toSmallCaps(parts[2])
+                        : toSmallCaps(DEFAULT_ALBUM_NAME);
+
+                    writeAudioId3Tags(inputPath, { title, artist, album });
+
+                    await sock.sendMessage(from, {
+                        audio: { url: inputPath },
+                        mimetype: 'audio/mpeg',
+                        ptt: false,
+                        fileName: `${cleanFileName(title)}.mp3`
+                    }, { quoted: msg });
+
+                    await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
+                    return;
+                }
+
+                // 🧩 Sticker / Image / Video EXIF
+                const userName = msg.pushName || 'User';
                 let packname = '';
                 let author = '';
 
@@ -749,15 +832,12 @@ module.exports = [
             const oggPath = path.join(tempDir, `audstk_out_${jobId}.ogg`);
 
             try {
-                // 1. Download video
                 const downloaded = await downloadToTemp(info.mediaMsg, info.mediaType, 'mp4');
                 mp4Path = path.join(tempDir, `audstk_in_${jobId}.mp4`);
                 await fs.move(downloaded, mp4Path, { overwrite: true });
 
-                // 2. Check for audio stream
                 const videoHasAudio = await hasAudioStream(mp4Path);
 
-                // 3. Convert video to clean Animated WebP (< 480 KB, transparent, auto-downloads) + EXIF
                 const rawWebp = await mediaToWebpBuffer(mp4Path, 'video', webpPath);
                 const cfg = getStickerConfig();
                 const userName = msg.pushName || 'User';
@@ -766,14 +846,12 @@ module.exports = [
 
                 const finalWebp = await addExifToWebp(rawWebp, packname, author);
 
-                // Fallback if video has NO audio track
                 if (!videoHasAudio) {
                     await sock.sendMessage(from, { sticker: finalWebp }, { quoted: msg });
                     await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
                     return;
                 }
 
-                // 4. Extract audio to WhatsApp Opus/OGG
                 await new Promise((resolve, reject) => {
                     ffmpeg(mp4Path)
                         .outputOptions([
@@ -788,7 +866,6 @@ module.exports = [
                         .save(oggPath);
                 });
 
-                // 5. Upload both payloads separately
                 const { audioMessage } = await prepareWAMessageMedia(
                     { audio: fs.readFileSync(oggPath), mimetype: 'audio/ogg; codecs=opus', ptt: true },
                     { upload: sock.waUploadToServer }
@@ -801,7 +878,6 @@ module.exports = [
                     { upload: sock.waUploadToServer }
                 );
 
-                // 6. Attach Sound Sticker fields (encoded via proto patch field 24/25/26 + wrapper 134)
                 stickerMessage.premium = 0;
                 stickerMessage.isAnimated = finalWebp.includes('ANIM');
                 stickerMessage.emojis = '🔊';
