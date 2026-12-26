@@ -1,4 +1,5 @@
 const axios = require('axios');
+const https = require('https');
 const fs = require('fs-extra');
 const path = require('path');
 const os = require('os');
@@ -14,14 +15,21 @@ try {
 } catch {}
 
 const API_BASE = (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '');
+const UPLOAD_API_URL = (process.env.UPLOAD_RELAY_URL || `${API_BASE}/api/upload`).trim();
 const IMGBB_KEY = (process.env.IMGBB_API_KEY || '').trim();
 const NORA_FOOTER = '_ᴘᴏᴡᴇʀᴇᴅ ʙʏ ɴᴏʀᴀ_';
 const CALM_ERROR = '⚠️ Something went wrong. Please try again in a moment.';
 const MENU_TTL_MS = 5 * 60 * 1000;
+const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;   // 12 MB safe limit for 256 MiB RAM
+const MAX_FIND_RAW_BYTES = 25 * 1024 * 1024; // 25 MB raw clip before ffmpeg trims
 
-const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+// Force IPv4 to avoid broken IPv6 routing inside Docker/Spaceify containers
+const ipv4Agent = new https.Agent({ family: 4, keepAlive: false });
 
-// Reply-handler caches (auto-expire after 5 mins)
+let relayUnavailableUntil = 0;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 const pendingFontMenus = new Map();
 const pendingRingtoneMenus = new Map();
 
@@ -37,22 +45,36 @@ function savePending(map, menuId, payload) {
     }
 }
 
-async function sendCalmError(sock, from, msg) {
+async function sendCalmError(sock, from, msg, err = null, label = 'TOOLS', usedHost = '') {
+    if (err) {
+        const status = err?.response?.status;
+        const hostTag = usedHost ? ` host=${usedHost}` : '';
+        console.error(`❌ [${label}]${hostTag}`, status ? `HTTP ${status}` : '', err?.message || err);
+    }
     try {
         await sock.sendMessage(from, { react: { text: '❌', key: msg.key } });
-        await sock.sendMessage(from, { text: CALM_ERROR }, { quoted: msg });
+        let text = CALM_ERROR;
+        if (String(err?.message || '').startsWith('file_too_large:')) {
+            const mb = String(err.message).split(':')[1];
+            text = `⚠️ *File is too large (${mb} MB).* Max allowed is ${label === 'FIND' ? '25' : '12'} MB.`;
+        } else if (err?.message === 'upload_failed') {
+            text = '⚠️ *Upload failed right now.* Please try again in a moment.';
+        }
+        await sock.sendMessage(from, { text }, { quoted: msg });
     } catch {}
 }
 
 async function fetchWithRetry(url, retries = 3, timeout = 30000) {
     for (let i = 1; i <= retries; i++) {
         try {
-            const { data } = await axios.get(url, { timeout });
+            const { data } = await axios.get(url, { timeout, httpsAgent: ipv4Agent });
             if (data && data.status && (data.result || data.styles)) {
                 return data;
             }
-            throw new Error('invalid');
+            throw new Error(data?.error || 'invalid');
         } catch (err) {
+            const status = err?.response?.status;
+            if (status && status >= 400 && status < 500 && status !== 429) throw err;
             if (i === retries) throw err;
             await sleep(1200);
         }
@@ -60,27 +82,205 @@ async function fetchWithRetry(url, retries = 3, timeout = 30000) {
 }
 
 function unwrapAll(m) {
-    if (!m) return null;
-    if (m.deviceSentMessage) return unwrapAll(m.deviceSentMessage.message);
-    if (m.ephemeralMessage) return unwrapAll(m.ephemeralMessage.message);
-    if (m.viewOnceMessage) return unwrapAll(m.viewOnceMessage.message);
-    if (m.viewOnceMessageV2) return unwrapAll(m.viewOnceMessageV2.message);
-    if (m.viewOnceMessageV2Extension) return unwrapAll(m.viewOnceMessageV2Extension.message);
-    if (m.documentWithCaptionMessage) return unwrapAll(m.documentWithCaptionMessage.message);
-    return m;
+    let cur = m;
+    for (let i = 0; i < 8 && cur; i++) {
+        if (cur.deviceSentMessage?.message) cur = cur.deviceSentMessage.message;
+        else if (cur.ephemeralMessage?.message) cur = cur.ephemeralMessage.message;
+        else if (cur.viewOnceMessage?.message) cur = cur.viewOnceMessage.message;
+        else if (cur.viewOnceMessageV2?.message) cur = cur.viewOnceMessageV2.message;
+        else if (cur.viewOnceMessageV2Extension?.message) cur = cur.viewOnceMessageV2Extension.message;
+        else if (cur.documentWithCaptionMessage?.message) cur = cur.documentWithCaptionMessage.message;
+        else break;
+    }
+    return cur;
 }
 
-async function downloadToTemp(mediaMsg, mediaType, ext) {
-    const tempFile = path.join(os.tmpdir(), `nova_tool_${Date.now()}_${Math.floor(Math.random() * 10000)}.${ext}`);
+function extractContextInfo(root) {
+    return (
+        root?.extendedTextMessage?.contextInfo ||
+        root?.imageMessage?.contextInfo ||
+        root?.videoMessage?.contextInfo ||
+        root?.ptvMessage?.contextInfo ||
+        root?.audioMessage?.contextInfo ||
+        root?.stickerMessage?.contextInfo ||
+        root?.documentMessage?.contextInfo ||
+        {}
+    );
+}
+
+function cleanExtractedUrl(raw) {
+    let url = String(raw || '').trim();
+    url = url.replace(/^[<("'`\[]+/, '').replace(/[>)"'`\],;:.!?]+$/, '');
+    if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
+    return url;
+}
+
+function normalizeDirectUrl(rawUrl) {
+    const cleaned = cleanExtractedUrl(rawUrl);
+    try {
+        const parsed = new URL(cleaned);
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+        const host = parsed.hostname.toLowerCase();
+        if ((host === 'tmpfiles.org' || host === 'www.tmpfiles.org') && !parsed.pathname.startsWith('/dl/')) {
+            return `https://tmpfiles.org/dl${parsed.pathname}`;
+        }
+        return parsed.toString();
+    } catch {
+        return null;
+    }
+}
+
+function extractMediaUrlFromText(text) {
+    const s = String(text || '');
+    if (!s) return null;
+    const fullMatch = s.match(/https?:\/\/[^\s<>'"]+/i);
+    if (fullMatch) return normalizeDirectUrl(fullMatch[0]);
+    const bareMatch = s.match(/\b(?:(?:files|litter)\.catbox\.moe|[a-z0-9-]+\.uguu\.se|i\.ibb\.co|tmpfiles\.org)\/[^\s<>'"]+/i);
+    if (bareMatch) return normalizeDirectUrl(bareMatch[0]);
+    return null;
+}
+
+function isLikelyScanImageUrl(rawText) {
+    const s = String(rawText || '').trim();
+    if (!s || /\s/.test(s)) return false;
+    const url = extractMediaUrlFromText(s);
+    if (!url) return false;
+    return (
+        /\.(png|jpe?g|webp|jfif|gif)(\?.*)?$/i.test(url) ||
+        /\/cdn\//i.test(url) ||
+        /^https?:\/\/(?:(?:files|litter)\.catbox\.moe|[a-z0-9-]+\.uguu\.se|i\.ibb\.co|tmpfiles\.org)\//i.test(url)
+    );
+}
+
+function sanitizeFileName(rawName, fallback = 'media.bin') {
+    const base = path.basename(String(rawName || fallback)).replace(/["\r\n]/g, '_').trim();
+    return base || fallback;
+}
+
+function detectMimeFromName(fileName) {
+    const ext = path.extname(String(fileName || '')).toLowerCase();
+    const map = {
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.png': 'image/png',
+        '.webp': 'image/webp',
+        '.gif': 'image/gif',
+        '.bmp': 'image/bmp',
+        '.mp4': 'video/mp4',
+        '.mov': 'video/quicktime',
+        '.mkv': 'video/x-matroska',
+        '.webm': 'video/webm',
+        '.mp3': 'audio/mpeg',
+        '.ogg': 'audio/ogg',
+        '.opus': 'audio/ogg',
+        '.m4a': 'audio/mp4',
+        '.wav': 'audio/wav',
+        '.pdf': 'application/pdf'
+    };
+    return map[ext] || 'application/octet-stream';
+}
+
+function detectHostFromUrl(url) {
+    const u = String(url || '').toLowerCase();
+    if (u.includes('litter.catbox.moe')) return 'Litterbox';
+    if (u.includes('catbox.moe')) return 'Catbox';
+    if (u.includes('uguu.se')) return 'Uguu';
+    if (u.includes('tmpfiles.org')) return 'Tmpfiles';
+    if (u.includes('ibb.co')) return 'ImgBB';
+    return 'RenderAPI';
+}
+
+function buildMultipart(fields = [], files = []) {
+    const boundary = `----NoraBoundary${Date.now()}${Math.random().toString(16).slice(2)}`;
+    const chunks = [];
+
+    for (const { name, value } of fields) {
+        chunks.push(Buffer.from(
+            `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`
+        ));
+    }
+    for (const { name, fileName, contentType, buffer } of files) {
+        chunks.push(Buffer.from(
+            `--${boundary}\r\nContent-Disposition: form-data; name="${name}"; filename="${fileName}"\r\nContent-Type: ${contentType || 'application/octet-stream'}\r\n\r\n`
+        ));
+        chunks.push(buffer);
+        chunks.push(Buffer.from('\r\n'));
+    }
+    chunks.push(Buffer.from(`--${boundary}--\r\n`));
+
+    const body = Buffer.concat(chunks);
+    return {
+        body,
+        headers: {
+            'Content-Type': `multipart/form-data; boundary=${boundary}`,
+            'Content-Length': body.length,
+            'User-Agent': 'Mozilla/5.0'
+        }
+    };
+}
+
+function logUploadFail(host, err) {
+    const status = err?.response?.status;
+    const remoteMsg = err?.response?.data?.error || err?.response?.data?.message || '';
+    const details = Array.isArray(err?.response?.data?.details)
+        ? ` [${err.response.data.details.join(' | ')}]`
+        : (err?.response?.data?.details ? ` [${err.response.data.details}]` : '');
+    console.error(
+        `[UPLOAD] ${host} failed:`,
+        status ? `HTTP ${status}${remoteMsg ? ` (${remoteMsg})` : ''}${details}` : (err?.code || err?.message || err)
+    );
+}
+
+function parseRenderUploadResponse(data) {
+    const rawUrl =
+        data?.result?.url ||
+        (typeof data?.result === 'string' ? data.result : '') ||
+        data?.url ||
+        '';
+    if (data?.status !== false && typeof rawUrl === 'string' && /^https?:\/\//i.test(rawUrl.trim())) {
+        const finalUrl = normalizeDirectUrl(rawUrl.trim()) || rawUrl.trim();
+        const host = data?.result?.host || data?.host || detectHostFromUrl(finalUrl);
+        return { url: finalUrl, host: `Render(${host})` };
+    }
+    throw new Error(data?.error || 'No URL in Render upload response');
+}
+
+async function downloadToTemp(mediaMsg, mediaType, ext, maxBytes = MAX_UPLOAD_BYTES) {
+    const declared = Number(mediaMsg?.fileLength || 0);
+    if (declared > maxBytes) {
+        throw new Error(`file_too_large:${(declared / (1024 * 1024)).toFixed(1)}`);
+    }
+
+    const tempFile = path.join(os.tmpdir(), `nora_tool_${Date.now()}_${Math.floor(Math.random() * 10000)}.${ext}`);
     const stream = await downloadContentFromMessage(mediaMsg, mediaType);
     const writeStream = fs.createWriteStream(tempFile);
-    await new Promise((resolve, reject) => {
-        stream.pipe(writeStream);
-        stream.on('error', reject);
-        writeStream.on('finish', resolve);
-        writeStream.on('error', reject);
-    });
-    return tempFile;
+    let total = 0;
+
+    try {
+        for await (const chunk of stream) {
+            total += chunk.length;
+            if (total > maxBytes) {
+                throw new Error(`file_too_large:${(total / (1024 * 1024)).toFixed(1)}`);
+            }
+            if (!writeStream.write(chunk)) {
+                await new Promise((resolve, reject) => {
+                    writeStream.once('drain', resolve);
+                    writeStream.once('error', reject);
+                });
+            }
+        }
+        await new Promise((resolve, reject) => {
+            writeStream.once('finish', resolve);
+            writeStream.once('error', reject);
+            writeStream.end();
+        });
+        return tempFile;
+    } catch (err) {
+        if (typeof stream?.destroy === 'function') stream.destroy();
+        writeStream.destroy();
+        await fs.remove(tempFile).catch(() => {});
+        throw err;
+    }
 }
 
 async function cleanup(...files) {
@@ -89,107 +289,266 @@ async function cleanup(...files) {
     }
 }
 
-async function convertToMp3Temp(inputPath) {
-    const outPath = path.join(os.tmpdir(), `nova_shazam_${Date.now()}_${Math.floor(Math.random() * 10000)}.mp3`);
-    await execFileAsync(FFMPEG_BIN, [
-        '-y', '-i', inputPath, '-t', '25', '-vn',
-        '-acodec', 'libmp3lame', '-ab', '128k', '-ar', '44100', outPath
-    ]);
+async function convertToMp3Temp(inputPath, profile = 'standard') {
+    const outPath = path.join(os.tmpdir(), `nora_shazam_${profile}_${Date.now()}_${Math.floor(Math.random() * 10000)}.mp3`);
+    const args = profile === 'tiny'
+        ? [
+            '-y', '-fflags', '+genpts+discardcorrupt', '-err_detect', 'ignore_err',
+            '-i', inputPath, '-t', '10', '-vn',
+            '-ac', '1', '-ar', '22050', '-acodec', 'libmp3lame', '-ab', '48k', outPath
+        ]
+        : [
+            '-y', '-fflags', '+genpts+discardcorrupt', '-err_detect', 'ignore_err',
+            '-i', inputPath, '-t', '20', '-vn',
+            '-ac', '2', '-ar', '44100', '-acodec', 'libmp3lame', '-ab', '96k', outPath
+        ];
+
+    await execFileAsync(FFMPEG_BIN, args, { timeout: 30000, maxBuffer: 2 * 1024 * 1024 });
     return outPath;
 }
 
-// Strict Uploader Order: Catbox -> Uguu -> Tmpfiles -> Litterbox -> ImgBB (images)
-async function uploadMediaUrl(filePath, fileName) {
-    const fileBuf = await fs.readFile(filePath);
-    const blob = new Blob([fileBuf]);
-    const isImage = /\.(jpe?g|png|webp|gif|bmp)$/i.test(fileName);
-
-    // 1. Catbox (Permanent)
+async function compressImageBuffer(inputBuffer, maxWidth = 1280, quality = 6) {
+    const id = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+    const inPath = path.join(os.tmpdir(), `nora_timg_in_${id}.bin`);
+    const outPath = path.join(os.tmpdir(), `nora_timg_out_${id}.jpg`);
     try {
-        const form = new FormData();
-        form.append('reqtype', 'fileupload');
-        form.append('fileToUpload', blob, fileName);
-        const res = await fetch('https://catbox.moe/user/api.php', {
-            method: 'POST',
-            body: form,
-            headers: { 'User-Agent': 'Mozilla/5.0' },
-            signal: AbortSignal.timeout(25000)
-        });
-        const text = (await res.text()).trim();
-        if (res.ok && text.startsWith('http')) return { url: text, host: 'Catbox' };
-    } catch {}
+        await fs.writeFile(inPath, inputBuffer);
+        await execFileAsync(
+            FFMPEG_BIN,
+            [
+                '-y', '-i', inPath,
+                '-frames:v', '1',
+                '-vf', `scale=min(${maxWidth}\\,iw):-2`,
+                '-q:v', String(quality),
+                outPath
+            ],
+            { timeout: 20000, maxBuffer: 2 * 1024 * 1024 }
+        );
+        const buf = await fs.readFile(outPath);
+        return buf && buf.length > 0 ? buf : null;
+    } catch {
+        return null;
+    } finally {
+        await cleanup(inPath, outPath);
+    }
+}
 
-    // 2. Uguu
-    try {
-        const form = new FormData();
-        form.append('files[]', blob, fileName);
-        const res = await fetch('https://uguu.se/upload', {
-            method: 'POST',
-            body: form,
-            headers: { 'User-Agent': 'Mozilla/5.0' },
-            signal: AbortSignal.timeout(25000)
-        });
-        const data = await res.json();
-        if (data?.success && data?.files?.[0]?.url) return { url: data.files[0].url, host: 'Uguu' };
-    } catch {}
+async function postRawToRenderRelay(payloadBuf, safeName, mimeType, label = 'orig') {
+    if (!UPLOAD_API_URL || Date.now() < relayUnavailableUntil) return { uploaded: null, status: 0 };
 
-    // 3. Tmpfiles (Direct Link)
-    try {
-        const form = new FormData();
-        form.append('file', blob, fileName);
-        const res = await fetch('https://tmpfiles.org/api/v1/upload', {
-            method: 'POST',
-            body: form,
-            headers: { 'User-Agent': 'Mozilla/5.0' },
-            signal: AbortSignal.timeout(25000)
-        });
-        const data = await res.json();
-        if (data?.data?.url) {
-            const directUrl = data.data.url
-                .replace('http://', 'https://')
-                .replace('tmpfiles.org/', 'tmpfiles.org/dl/');
-            return { url: directUrl, host: 'Tmpfiles' };
+    const rawEndpoint = `${UPLOAD_API_URL}?filename=${encodeURIComponent(safeName)}`;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+            const { data } = await axios.post(rawEndpoint, payloadBuf, {
+                timeout: 35000,
+                maxBodyLength: 22 * 1024 * 1024,
+                maxContentLength: 5 * 1024 * 1024,
+                httpsAgent: ipv4Agent,
+                transformRequest: [(d) => d],
+                headers: {
+                    'Content-Type': mimeType,
+                    'Content-Length': payloadBuf.length,
+                    'User-Agent': 'Mozilla/5.0'
+                }
+            });
+            return { uploaded: parseRenderUploadResponse(data), status: 200 };
+        } catch (err) {
+            const status = err?.response?.status || 0;
+            logUploadFail(`RenderRaw(${label})#${attempt}`, err);
+
+            if (status === 404 || status === 405) {
+                relayUnavailableUntil = Date.now() + 10 * 60 * 1000;
+                return { uploaded: null, status };
+            }
+            if (status === 413) {
+                return { uploaded: null, status: 413 };
+            }
+            if (status === 400 || status === 415) {
+                // Fallback to JSON base64 mode only if raw binary wasn't accepted
+                try {
+                    const { data } = await axios.post(
+                        UPLOAD_API_URL,
+                        {
+                            base64: payloadBuf.toString('base64'),
+                            filename: safeName,
+                            mime: mimeType
+                        },
+                        {
+                            timeout: 35000,
+                            maxBodyLength: 22 * 1024 * 1024,
+                            maxContentLength: 5 * 1024 * 1024,
+                            httpsAgent: ipv4Agent,
+                            headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0' }
+                        }
+                    );
+                    return { uploaded: parseRenderUploadResponse(data), status: 200 };
+                } catch (err2) {
+                    logUploadFail(`RenderJSON(${label})`, err2);
+                    return { uploaded: null, status: err2?.response?.status || 0 };
+                }
+            }
+            const retryable = !status || status === 502 || status === 503 || status === 504;
+            if (attempt === 1 && retryable) {
+                await sleep(1500);
+                continue;
+            }
+            return { uploaded: null, status };
         }
-    } catch {}
+    }
+    return { uploaded: null, status: 0 };
+}
 
-    // 4. Litterbox (72h)
+// Primary: Render /api/upload in Raw Binary mode (bypasses express.json 100kb limit!)
+// Fallback: Direct IPv4 Catbox -> Uguu -> Tmpfiles -> Litterbox -> ImgBB
+async function uploadMediaUrl(filePath, fileName) {
+    const stat = await fs.stat(filePath);
+    if (stat.size > MAX_UPLOAD_BYTES) {
+        throw new Error(`file_too_large:${(stat.size / (1024 * 1024)).toFixed(1)}`);
+    }
+
+    const safeName = sanitizeFileName(fileName, `nora_${Date.now()}.bin`);
+    const mimeType = detectMimeFromName(safeName);
+    const isImage = /\.(jpe?g|png|webp|gif|bmp)$/i.test(safeName);
+    const fileBuf = await fs.readFile(filePath);
+
+    // 1. Primary: Render Upload API (Raw Binary -> optional image 413 compression)
+    let relayRes = await postRawToRenderRelay(fileBuf, safeName, mimeType, 'orig');
+    if (relayRes.uploaded) return relayRes.uploaded;
+
+    if (relayRes.status === 413 && isImage) {
+        const jpgName = safeName.replace(/\.[^.]+$/, '') + '.jpg';
+        for (const [label, maxW, q] of [['1280px', 1280, 5], ['800px', 800, 10], ['560px', 560, 14]]) {
+            const comp = await compressImageBuffer(fileBuf, maxW, q);
+            if (!comp || comp.length >= fileBuf.length) continue;
+            console.log(`[UPLOAD] RenderAPI retrying compressed (${label}, ${(comp.length / 1024).toFixed(0)} KB)...`);
+            relayRes = await postRawToRenderRelay(comp, jpgName, 'image/jpeg', label);
+            if (relayRes.uploaded) return relayRes.uploaded;
+            if (relayRes.status !== 413) break;
+        }
+    }
+
+    // 2. Fallback: Catbox (Permanent)
     try {
-        const form = new FormData();
-        form.append('reqtype', 'fileupload');
-        form.append('time', '72h');
-        form.append('fileToUpload', blob, fileName);
-        const res = await fetch('https://litterbox.catbox.moe/resources/internals/api.php', {
-            method: 'POST',
-            body: form,
-            headers: { 'User-Agent': 'Mozilla/5.0' },
-            signal: AbortSignal.timeout(25000)
+        const mp = buildMultipart(
+            [{ name: 'reqtype', value: 'fileupload' }],
+            [{ name: 'fileToUpload', fileName: safeName, contentType: mimeType, buffer: fileBuf }]
+        );
+        const res = await axios.post('https://catbox.moe/user/api.php', mp.body, {
+            headers: mp.headers,
+            timeout: 20000,
+            maxBodyLength: 18 * 1024 * 1024,
+            httpsAgent: ipv4Agent,
+            responseType: 'text',
+            transformResponse: [(d) => d]
         });
-        const text = (await res.text()).trim();
-        if (res.ok && text.startsWith('http')) return { url: text, host: 'Litterbox' };
-    } catch {}
+        const text = String(res.data || '').trim();
+        if (text.startsWith('http')) return { url: text, host: 'Catbox' };
+    } catch (err) {
+        logUploadFail('Catbox', err);
+    }
 
-    // 5. ImgBB (Images only, requires IMGBB_API_KEY)
+    // 3. Fallback: Uguu
+    try {
+        const mp = buildMultipart(
+            [],
+            [{ name: 'files[]', fileName: safeName, contentType: mimeType, buffer: fileBuf }]
+        );
+        const res = await axios.post('https://uguu.se/upload', mp.body, {
+            headers: mp.headers,
+            timeout: 20000,
+            maxBodyLength: 18 * 1024 * 1024,
+            httpsAgent: ipv4Agent
+        });
+        const url = res.data?.files?.[0]?.url;
+        if (res.data?.success && typeof url === 'string' && url.startsWith('http')) {
+            return { url, host: 'Uguu' };
+        }
+    } catch (err) {
+        logUploadFail('Uguu', err);
+    }
+
+    // 4. Fallback: Tmpfiles (Direct /dl/ Link)
+    try {
+        const mp = buildMultipart(
+            [],
+            [{ name: 'file', fileName: safeName, contentType: mimeType, buffer: fileBuf }]
+        );
+        const res = await axios.post('https://tmpfiles.org/api/v1/upload', mp.body, {
+            headers: mp.headers,
+            timeout: 20000,
+            maxBodyLength: 18 * 1024 * 1024,
+            httpsAgent: ipv4Agent
+        });
+        if (res.data?.data?.url) {
+            const directUrl = normalizeDirectUrl(res.data.data.url);
+            if (directUrl) return { url: directUrl, host: 'Tmpfiles' };
+        }
+    } catch (err) {
+        logUploadFail('Tmpfiles', err);
+    }
+
+    // 5. Fallback: Litterbox (72h)
+    try {
+        const mp = buildMultipart(
+            [{ name: 'reqtype', value: 'fileupload' }, { name: 'time', value: '72h' }],
+            [{ name: 'fileToUpload', fileName: safeName, contentType: mimeType, buffer: fileBuf }]
+        );
+        const res = await axios.post('https://litterbox.catbox.moe/resources/internals/api.php', mp.body, {
+            headers: mp.headers,
+            timeout: 20000,
+            maxBodyLength: 18 * 1024 * 1024,
+            httpsAgent: ipv4Agent,
+            responseType: 'text',
+            transformResponse: [(d) => d]
+        });
+        const text = String(res.data || '').trim();
+        if (text.startsWith('http')) return { url: text, host: 'Litterbox' };
+    } catch (err) {
+        logUploadFail('Litterbox', err);
+    }
+
+    // 6. Fallback: ImgBB (Images only, requires IMGBB_API_KEY)
     if (isImage && IMGBB_KEY) {
         try {
-            const form = new FormData();
-            form.append('image', fileBuf.toString('base64'));
-            const res = await fetch(`https://api.imgbb.com/1/upload?key=${encodeURIComponent(IMGBB_KEY)}`, {
-                method: 'POST',
-                body: form,
-                headers: { 'User-Agent': 'Mozilla/5.0' },
-                signal: AbortSignal.timeout(25000)
-            });
-            const data = await res.json();
-            const imgUrl = data?.data?.url || data?.data?.display_url;
-            if (data?.success && imgUrl) return { url: imgUrl, host: 'ImgBB' };
-        } catch {}
+            const mp = buildMultipart([{ name: 'image', value: fileBuf.toString('base64') }], []);
+            const res = await axios.post(
+                `https://api.imgbb.com/1/upload?key=${encodeURIComponent(IMGBB_KEY)}`,
+                mp.body,
+                { headers: mp.headers, timeout: 20000, httpsAgent: ipv4Agent }
+            );
+            const imgUrl = res.data?.data?.url || res.data?.data?.display_url;
+            if (res.data?.success && imgUrl) return { url: imgUrl, host: 'ImgBB' };
+        } catch (err) {
+            logUploadFail('ImgBB', err);
+        }
     }
 
     throw new Error('upload_failed');
 }
 
-async function uploadShazamMp3(filePath, fileName) {
-    return uploadMediaUrl(filePath, fileName);
+// Dedicated Shazam uploader: retries tiny 10s/48k mono MP3 (~60 KB) if standard clip hits HTTP 413
+async function uploadShazamMp3(rawPath, primaryMp3Path) {
+    const firstBuf = await fs.readFile(primaryMp3Path);
+    const firstName = `track_${Date.now()}.mp3`;
+    const firstRelay = await postRawToRenderRelay(firstBuf, firstName, 'audio/mpeg', 'std-mp3');
+    if (firstRelay.uploaded) return firstRelay.uploaded;
+
+    if (firstRelay.status === 413) {
+        let tinyPath = null;
+        try {
+            tinyPath = await convertToMp3Temp(rawPath, 'tiny');
+            const tinyBuf = await fs.readFile(tinyPath);
+            console.log(`[UPLOAD] RenderAPI retrying tiny MP3 (${(tinyBuf.length / 1024).toFixed(0)} KB)...`);
+            const tinyRelay = await postRawToRenderRelay(tinyBuf, `track_s_${Date.now()}.mp3`, 'audio/mpeg', 'tiny-mp3');
+            if (tinyRelay.uploaded) return tinyRelay.uploaded;
+        } catch (err) {
+            logUploadFail('TinyMP3', err);
+        } finally {
+            await cleanup(tinyPath);
+        }
+    }
+
+    return uploadMediaUrl(primaryMp3Path, firstName);
 }
 
 const LANG_MAP = {
@@ -241,7 +600,7 @@ module.exports = [
         async execute(sock, msg, args, { reply, prefix, sender }) {
             const from = msg.key.remoteJid;
             const root = unwrapAll(msg.message);
-            const ctx = root?.extendedTextMessage?.contextInfo;
+            const ctx = extractContextInfo(root);
 
             let targetJid = null;
             if (args.length > 0) {
@@ -279,8 +638,8 @@ module.exports = [
                 }, { quoted: msg });
 
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-            } catch {
-                await sendCalmError(sock, from, msg);
+            } catch (err) {
+                await sendCalmError(sock, from, msg, err, 'GETPP');
             }
         }
     },
@@ -293,11 +652,31 @@ module.exports = [
         async execute(sock, msg, args, { reply, prefix }) {
             const from = msg.key.remoteJid;
             const root = unwrapAll(msg.message);
-            const quoted = unwrapAll(root?.extendedTextMessage?.contextInfo?.quotedMessage);
+            const quoted = unwrapAll(extractContextInfo(root)?.quotedMessage);
             const query = args.join(' ').trim();
 
-            const isRepliedImage = Boolean(quoted?.imageMessage);
-            const isImageUrl = /^https?:\/\/.+\.(png|jpe?g|webp|jfif|gif)(\?.*)?$/i.test(query) || /^https?:\/\/.+\/cdn\/.+/i.test(query);
+            let imgNode = null;
+            let imgType = 'image';
+            let imgExt = 'jpg';
+
+            if (quoted?.imageMessage) {
+                imgNode = quoted.imageMessage;
+                imgType = 'image';
+            } else if (quoted?.documentMessage && String(quoted.documentMessage.mimetype || '').startsWith('image/')) {
+                imgNode = quoted.documentMessage;
+                imgType = 'document';
+            } else if (!query && root?.imageMessage) {
+                imgNode = root.imageMessage;
+                imgType = 'image';
+            }
+
+            if (imgNode) {
+                const mime = String(imgNode.mimetype || '');
+                imgExt = mime.includes('png') ? 'png' : (mime.includes('webp') ? 'webp' : 'jpg');
+            }
+
+            const isRepliedImage = Boolean(imgNode);
+            const isImageUrl = !isRepliedImage && isLikelyScanImageUrl(query);
 
             if (!query && !isRepliedImage) {
                 return reply(
@@ -309,14 +688,17 @@ module.exports = [
 
             await sock.sendMessage(from, { react: { text: '⏳', key: msg.key } });
             let tempPath = null;
+            let usedHost = '';
 
             try {
                 if (isRepliedImage || isImageUrl) {
-                    let scanUrl = query;
+                    let scanUrl = isImageUrl ? extractMediaUrlFromText(query) : query;
+                    usedHost = isImageUrl ? 'DirectLink' : '';
                     if (isRepliedImage) {
-                        tempPath = await downloadToTemp(quoted.imageMessage, 'image', 'jpg');
-                        const uploaded = await uploadMediaUrl(tempPath, `qr_${Date.now()}.jpg`);
+                        tempPath = await downloadToTemp(imgNode, imgType, imgExt);
+                        const uploaded = await uploadMediaUrl(tempPath, `qr_${Date.now()}.${imgExt}`);
                         scanUrl = uploaded.url;
+                        usedHost = uploaded.host;
                     }
 
                     const data = await fetchWithRetry(`${API_BASE}/api/qr?action=generate&url=${encodeURIComponent(scanUrl)}`, 3);
@@ -334,7 +716,7 @@ module.exports = [
 
                 let imgPayload;
                 if (data.result?.base64) {
-                    const b64 = data.result.base64.replace(/^data:image\/\w+;base64,/, '');
+                    const b64 = data.result.base64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
                     imgPayload = Buffer.from(b64, 'base64');
                 } else if (data.result?.image_url) {
                     imgPayload = { url: data.result.image_url };
@@ -348,8 +730,8 @@ module.exports = [
                 }, { quoted: msg });
 
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-            } catch {
-                await sendCalmError(sock, from, msg);
+            } catch (err) {
+                await sendCalmError(sock, from, msg, err, 'QR', usedHost);
             } finally {
                 await cleanup(tempPath);
             }
@@ -367,7 +749,7 @@ module.exports = [
 
             if (!url) {
                 const root = unwrapAll(msg.message);
-                const q = unwrapAll(root?.extendedTextMessage?.contextInfo?.quotedMessage);
+                const q = unwrapAll(extractContextInfo(root)?.quotedMessage);
                 const qText = q?.conversation || q?.extendedTextMessage?.text || '';
                 const match = qText.match(/https?:\/\/[^\s]+/);
                 if (match) url = match[0];
@@ -389,8 +771,8 @@ module.exports = [
                 }, { quoted: msg });
 
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-            } catch {
-                await sendCalmError(sock, from, msg);
+            } catch (err) {
+                await sendCalmError(sock, from, msg, err, 'TINYURL');
             }
         }
     },
@@ -425,7 +807,7 @@ module.exports = [
             let textToTranslate = args.slice(1).join(' ').trim();
             if (!textToTranslate) {
                 const root = unwrapAll(msg.message);
-                const q = unwrapAll(root?.extendedTextMessage?.contextInfo?.quotedMessage);
+                const q = unwrapAll(extractContextInfo(root)?.quotedMessage);
                 textToTranslate = q?.conversation || q?.extendedTextMessage?.text || q?.imageMessage?.caption || q?.videoMessage?.caption || '';
             }
 
@@ -449,13 +831,13 @@ module.exports = [
                 }, { quoted: msg });
 
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-            } catch {
-                await sendCalmError(sock, from, msg);
+            } catch (err) {
+                await sendCalmError(sock, from, msg, err, 'TRANSLATE');
             }
         }
     },
 
-    // ☁️ 5. URL
+    // ☁️ 5. URL (Uses Render /api/upload in Raw Binary mode first)
     {
         command: 'url',
         aliases: ['tourl', 'upload'],
@@ -463,21 +845,38 @@ module.exports = [
         async execute(sock, msg, args, { reply, prefix }) {
             const from = msg.key.remoteJid;
             const root = unwrapAll(msg.message);
-            const target = unwrapAll(root?.extendedTextMessage?.contextInfo?.quotedMessage) || root;
+            const target = unwrapAll(extractContextInfo(root)?.quotedMessage) || root;
 
             let mediaMsg = null, mediaType = null, ext = 'bin', fileName = null;
 
             if (target?.imageMessage) {
-                mediaMsg = target.imageMessage; mediaType = 'image'; ext = 'jpg';
+                const mime = String(target.imageMessage.mimetype || '');
+                mediaMsg = target.imageMessage;
+                mediaType = 'image';
+                ext = mime.includes('png') ? 'png' : (mime.includes('webp') ? 'webp' : (mime.includes('gif') ? 'gif' : 'jpg'));
             } else if (target?.videoMessage) {
-                mediaMsg = target.videoMessage; mediaType = 'video'; ext = 'mp4';
+                mediaMsg = target.videoMessage;
+                mediaType = 'video';
+                ext = 'mp4';
+            } else if (target?.ptvMessage) {
+                mediaMsg = target.ptvMessage;
+                mediaType = 'video';
+                ext = 'mp4';
             } else if (target?.audioMessage) {
-                mediaMsg = target.audioMessage; mediaType = 'audio'; ext = target.audioMessage.ptt ? 'ogg' : 'mp3';
+                const mime = String(target.audioMessage.mimetype || '');
+                mediaMsg = target.audioMessage;
+                mediaType = 'audio';
+                ext = target.audioMessage.ptt || /ogg|opus/i.test(mime)
+                    ? 'ogg'
+                    : (/m4a|mp4/i.test(mime) ? 'm4a' : (/wav/i.test(mime) ? 'wav' : 'mp3'));
             } else if (target?.stickerMessage) {
-                mediaMsg = target.stickerMessage; mediaType = 'sticker'; ext = 'webp';
+                mediaMsg = target.stickerMessage;
+                mediaType = 'sticker';
+                ext = 'webp';
             } else if (target?.documentMessage) {
-                mediaMsg = target.documentMessage; mediaType = 'document';
-                fileName = target.documentMessage.fileName || `file_${Date.now()}.bin`;
+                mediaMsg = target.documentMessage;
+                mediaType = 'document';
+                fileName = sanitizeFileName(target.documentMessage.fileName, `file_${Date.now()}.bin`);
                 ext = path.extname(fileName).replace('.', '') || 'bin';
             }
 
@@ -489,7 +888,7 @@ module.exports = [
 
             let tempPath = null;
             try {
-                tempPath = await downloadToTemp(mediaMsg, mediaType, ext);
+                tempPath = await downloadToTemp(mediaMsg, mediaType, ext, MAX_UPLOAD_BYTES);
                 const finalName = fileName || `nora_${Date.now()}.${ext}`;
                 const sizeMB = ((await fs.stat(tempPath)).size / (1024 * 1024)).toFixed(2);
                 const uploaded = await uploadMediaUrl(tempPath, finalName);
@@ -502,8 +901,8 @@ module.exports = [
                 }, { quoted: msg });
 
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-            } catch {
-                await sendCalmError(sock, from, msg);
+            } catch (err) {
+                await sendCalmError(sock, from, msg, err, 'URL');
             } finally {
                 await cleanup(tempPath);
             }
@@ -521,7 +920,7 @@ module.exports = [
 
             if (!url) {
                 const root = unwrapAll(msg.message);
-                const q = unwrapAll(root?.extendedTextMessage?.contextInfo?.quotedMessage);
+                const q = unwrapAll(extractContextInfo(root)?.quotedMessage);
                 const qText = q?.conversation || q?.extendedTextMessage?.text || '';
                 const match = qText.match(/https?:\/\/[^\s]+/);
                 if (match) url = match[0];
@@ -544,8 +943,8 @@ module.exports = [
                 }, { quoted: msg });
 
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-            } catch {
-                await sendCalmError(sock, from, msg);
+            } catch (err) {
+                await sendCalmError(sock, from, msg, err, 'SS');
             }
         }
     },
@@ -570,8 +969,8 @@ module.exports = [
                 }, { quoted: msg });
 
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-            } catch {
-                await sendCalmError(sock, from, msg);
+            } catch (err) {
+                await sendCalmError(sock, from, msg, err, 'LATIN');
             }
         }
     },
@@ -609,8 +1008,8 @@ module.exports = [
                 }, { quoted: msg });
 
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-            } catch {
-                await sendCalmError(sock, from, msg);
+            } catch (err) {
+                await sendCalmError(sock, from, msg, err, 'APK');
             }
         }
     },
@@ -658,13 +1057,13 @@ module.exports = [
 
                 await sock.sendMessage(from, { text: body }, { quoted: msg });
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-            } catch {
-                await sendCalmError(sock, from, msg);
+            } catch (err) {
+                await sendCalmError(sock, from, msg, err, 'LYRICS');
             }
         }
     },
 
-    // 🎧 10. SONG FINDER (SHAZAM)
+    // 🎧 10. SONG FINDER (SHAZAM — Reply Media OR Direct Catbox/Uguu URL)
     {
         command: 'find',
         aliases: ['shazam', 'whatsong', 'songfind', 'identify'],
@@ -673,27 +1072,32 @@ module.exports = [
             const from = msg.key.remoteJid;
             const p = prefix || '.';
             const root = unwrapAll(msg.message);
-            const quoted = unwrapAll(root?.extendedTextMessage?.contextInfo?.quotedMessage);
+            const quoted = unwrapAll(extractContextInfo(root)?.quotedMessage);
 
-            let mediaMsg = null, mediaType = null, ext = 'mp3', isVideo = false;
+            const argUrl = extractMediaUrlFromText(args.join(' ').trim());
+            const qText = quoted?.conversation || quoted?.extendedTextMessage?.text || '';
+            const directUrl = argUrl || extractMediaUrlFromText(qText);
 
-            if (quoted?.videoMessage) {
-                mediaMsg = quoted.videoMessage; mediaType = 'video'; ext = 'mp4'; isVideo = true;
-            } else if (quoted?.audioMessage) {
-                mediaMsg = quoted.audioMessage; mediaType = 'audio'; ext = quoted.audioMessage.ptt ? 'ogg' : 'mp3';
-            } else if (quoted?.documentMessage) {
-                const mime = String(quoted.documentMessage.mimetype || '');
-                if (mime.startsWith('video/')) {
-                    mediaMsg = quoted.documentMessage; mediaType = 'document'; ext = 'mp4'; isVideo = true;
-                } else if (mime.startsWith('audio/')) {
-                    mediaMsg = quoted.documentMessage; mediaType = 'document'; ext = 'mp3';
+            const pickMedia = (node) => {
+                if (!node) return null;
+                if (node.videoMessage) return { mediaMsg: node.videoMessage, mediaType: 'video', ext: 'mp4', isVideo: true };
+                if (node.ptvMessage) return { mediaMsg: node.ptvMessage, mediaType: 'video', ext: 'mp4', isVideo: true };
+                if (node.audioMessage) return { mediaMsg: node.audioMessage, mediaType: 'audio', ext: node.audioMessage.ptt ? 'ogg' : 'mp3', isVideo: false };
+                if (node.documentMessage) {
+                    const mime = String(node.documentMessage.mimetype || '');
+                    if (mime.startsWith('video/')) return { mediaMsg: node.documentMessage, mediaType: 'document', ext: 'mp4', isVideo: true };
+                    if (mime.startsWith('audio/')) return { mediaMsg: node.documentMessage, mediaType: 'document', ext: 'mp3', isVideo: false };
                 }
-            }
+                return null;
+            };
 
-            if (!mediaMsg) {
+            const picked = pickMedia(quoted) || pickMedia(root);
+
+            if (!directUrl && !picked) {
                 return reply(
-                    `⚠️ *ʀᴇᴘʟʏ ᴛᴏ ᴀ ᴠɪᴅᴇᴏ, ᴀᴜᴅɪᴏ, ᴏʀ ᴠᴏɪᴄᴇ ɴᴏᴛᴇ!*\n` +
-                    `_ᴇx: ʀᴇᴘʟʏ ᴛᴏ ᴀ ʀᴇᴇʟ/ꜱᴏɴɢ ᴡɪᴛʜ \`${p}find\`_`
+                    `⚠️ *ʀᴇᴘʟʏ ᴛᴏ ᴀ ᴠɪᴅᴇᴏ, ᴀᴜᴅɪᴏ, ᴠᴏɪᴄᴇ ɴᴏᴛᴇ, ᴏʀ ɢɪᴠᴇ ᴀ ʟɪɴᴋ!*\n` +
+                    `_ᴇx: ʀᴇᴘʟʏ ᴛᴏ ᴀ ʀᴇᴇʟ/ꜱᴏɴɢ ᴡɪᴛʜ \`${p}find\`_\n` +
+                    `_ᴅɪʀᴇᴄᴛ: \`${p}find https://files.catbox.moe/xxx.mp3\`_`
                 );
             }
 
@@ -701,20 +1105,29 @@ module.exports = [
 
             let tempRaw = null;
             let tempMp3 = null;
+            let usedHost = '';
 
             try {
-                tempRaw = await downloadToTemp(mediaMsg, mediaType, ext);
-                let uploadPath = tempRaw;
+                let targetAudioUrl = directUrl;
+                usedHost = directUrl ? 'DirectLink' : '';
 
-                try {
-                    tempMp3 = await convertToMp3Temp(tempRaw);
-                    uploadPath = tempMp3;
-                } catch {
-                    if (isVideo) throw new Error('conv_failed');
+                if (!targetAudioUrl && picked) {
+                    tempRaw = await downloadToTemp(picked.mediaMsg, picked.mediaType, picked.ext, MAX_FIND_RAW_BYTES);
+                    let uploadPath = tempRaw;
+
+                    try {
+                        tempMp3 = await convertToMp3Temp(tempRaw, 'standard');
+                        uploadPath = tempMp3;
+                    } catch {
+                        if (picked.isVideo) throw new Error('conv_failed');
+                    }
+
+                    const uploaded = await uploadShazamMp3(tempRaw, uploadPath);
+                    targetAudioUrl = uploaded.url;
+                    usedHost = uploaded.host;
                 }
 
-                const uploaded = await uploadShazamMp3(uploadPath, `track_${Date.now()}.mp3`);
-                const data = await fetchWithRetry(`${API_BASE}/api/shazam?url=${encodeURIComponent(uploaded.url)}`, 3, 45000);
+                const data = await fetchWithRetry(`${API_BASE}/api/shazam?url=${encodeURIComponent(targetAudioUrl)}`, 3, 45000);
                 const r = data.result;
                 if (!r?.title) throw new Error('empty');
 
@@ -739,8 +1152,8 @@ module.exports = [
 
                 await sock.sendMessage(from, { text: caption }, { quoted: msg });
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-            } catch {
-                await sendCalmError(sock, from, msg);
+            } catch (err) {
+                await sendCalmError(sock, from, msg, err, 'FIND', usedHost);
             } finally {
                 await cleanup(tempRaw, tempMp3);
             }
@@ -781,8 +1194,8 @@ module.exports = [
                 }, { quoted: msg });
 
                 await sock.sendMessage(menu.from, { react: { text: '✅', key: msg.key } });
-            } catch {
-                await sendCalmError(sock, menu.from, msg);
+            } catch (err) {
+                await sendCalmError(sock, menu.from, msg, err, 'RINGTONE');
             }
             return true;
         },
@@ -801,7 +1214,7 @@ module.exports = [
                     `${API_BASE}/api/ringtone?text=${encodeURIComponent(query)}&limit=15`,
                     3
                 );
-                const items = Array.isArray(data.result) ? data.result.filter(r => r?.audio) : [];
+                const items = Array.isArray(data.result) ? data.result.filter((r) => r?.audio) : [];
                 if (!items.length) throw new Error('empty');
 
                 const lines = items.map((r, i) => `*${i + 1}.* ${r.title || 'Ringtone'}`).join('\n');
@@ -819,8 +1232,8 @@ module.exports = [
                 }
 
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-            } catch {
-                await sendCalmError(sock, from, msg);
+            } catch (err) {
+                await sendCalmError(sock, from, msg, err, 'RINGTONE');
             }
         }
     },
@@ -856,7 +1269,7 @@ module.exports = [
 
             if (!text) {
                 const root = unwrapAll(msg.message);
-                const q = unwrapAll(root?.extendedTextMessage?.contextInfo?.quotedMessage);
+                const q = unwrapAll(extractContextInfo(root)?.quotedMessage);
                 text = (q?.conversation || q?.extendedTextMessage?.text || '').trim();
             }
 
@@ -871,7 +1284,7 @@ module.exports = [
                     `${API_BASE}/api/fancytext?text=${encodeURIComponent(text)}`,
                     3
                 );
-                const styles = Array.isArray(data.styles) ? data.styles.filter(s => s?.styled_text) : [];
+                const styles = Array.isArray(data.styles) ? data.styles.filter((s) => s?.styled_text) : [];
                 if (!styles.length) throw new Error('empty');
 
                 const lines = styles.map((s, i) => `*${i + 1}.* ${s.styled_text}`).join('\n');
@@ -889,8 +1302,8 @@ module.exports = [
                 }
 
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-            } catch {
-                await sendCalmError(sock, from, msg);
+            } catch (err) {
+                await sendCalmError(sock, from, msg, err, 'FONT');
             }
         }
     }

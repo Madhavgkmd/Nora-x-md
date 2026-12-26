@@ -14,7 +14,7 @@
 <br />
 
 <p align="center">
-  <a href="https://nora-pairing-site.onrender.com/">
+  <a href="https://nora-pairing-site-62x1.onrender.com/#pair">
     <img src="https://img.shields.io/badge/⚡_GET_SESSION_ID-00E5FF?style=for-the-badge&logo=whatsapp&logoColor=000000" alt="Get Session ID" />
   </a>
   <a href="https://github.com/Madhavgkmd/Nora-x-md/fork">

@@ -1,4 +1,5 @@
 const axios = require('axios');
+const https = require('https');
 const fs = require('fs-extra');
 const os = require('os');
 const path = require('path');
@@ -31,10 +32,29 @@ try {
     if (staticPath) FFMPEG_BIN = staticPath;
 } catch {}
 
+const API_BASE = (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '');
+const UPLOAD_API_URL = (process.env.UPLOAD_RELAY_URL || `${API_BASE}/api/upload`).trim();
 const IMGBB_KEY = (process.env.IMGBB_API_KEY || '').trim();
 const DEFAULT_THUMB_URL = 'https://files.catbox.moe/6vit0z.png';
 const DEFAULT_SOURCE_URL = 'https://whatsapp.com/channel/0029Vb9YZFR4IBh98euQMO1E';
 const GROUP_META_TTL_MS = 60 * 1000;
+const TMP_FALLBACK_DIR = path.join(__dirname, '../../temp');
+
+const ipv4Agent = new https.Agent({ family: 4, keepAlive: false });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+let relayUnavailableUntil = 0;
+
+// Safe download limits for 256 MiB RAM containers
+const MAX_AUDIO_DL_BYTES = 20 * 1024 * 1024;
+const MAX_VIDEO_DL_BYTES = 35 * 1024 * 1024;
+const MAX_IMAGE_DL_BYTES = 12 * 1024 * 1024;
+
+const AUDIO_EXT_RE = /\.(ogg|oga|opus|mp3|mpga|mp2|m4a|m4b|wav|aac|flac|amr|wma|weba|aiff?|caf|mid|midi)(\?|$|#)/i;
+const VIDEO_EXT_RE = /\.(mp4|mov|mkv|avi|flv|wmv|m4v|ogv|ts|mts|m2ts|vob|asf|3g2)(\?|$|#)/i;
+const AMBIGUOUS_EXT_RE = /\.(mpeg|mpg|mpe|webm|3gp)(\?|$|#)/i;
+const STICKER_EXT_RE = /\.(webp)(\?|$|#)/i;
+const IMAGE_EXT_RE = /\.(jpe?g|jfif|png|gif|bmp|tiff?|avif|heic)(\?|$|#)/i;
+
 const VALID_CARD_STYLES = ['status', 'contact', 'text', 'adreply', 'reply', 'off'];
 const SETTING_KEYS = new Set([
     'help', 'config', 'info', 'card', 'wave', 'ptv',
@@ -142,6 +162,17 @@ onSync('auto_mention', (fresh) => {
 function saveMentionCfg() {
     saveSection('auto_mention', mentionCfg);
     dlog('SAVE', `enabled=${mentionCfg.enabled} | wave=${mentionCfg.wave} | ptv=${mentionCfg.ptv} | card=${mentionCfg.card.style} | items=${mentionCfg.items.length}`);
+}
+
+async function getSafeTmpDir() {
+    const candidates = [os.tmpdir(), TMP_FALLBACK_DIR];
+    for (const dir of candidates) {
+        try {
+            await fs.ensureDir(dir);
+            return dir;
+        } catch {}
+    }
+    return os.tmpdir();
 }
 
 function unwrapMsg(m) {
@@ -321,7 +352,428 @@ async function streamToBuffer(stream) {
     return Buffer.concat(chunks);
 }
 
-// Compute 64-bar WhatsApp audio waveform (values 0..100) from 1kHz mono s16le PCM
+// ==========================================
+// 🌐 UNIVERSAL URL NORMALIZATION & DOWNLOAD
+// ==========================================
+function normalizeMediaUrl(rawUrl) {
+    let url = String(rawUrl || '').replace(/[,;>\]]+$/, '').trim();
+    if (!/^https?:\/\/\S+/i.test(url)) return '';
+
+    // 1. Tmpfiles page -> direct download link
+    if (/^https?:\/\/(www\.)?tmpfiles\.org\/(?!dl\/)/i.test(url)) {
+        return url.replace(/^https?:\/\/(www\.)?tmpfiles\.org\//i, 'https://tmpfiles.org/dl/');
+    }
+
+    // 2. Google Drive share link -> direct download link
+    const gdFile = url.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/i);
+    if (gdFile) {
+        return `https://drive.google.com/uc?export=download&id=${gdFile[1]}`;
+    }
+    const gdOpen = url.match(/drive\.google\.com\/(?:open|uc)\?[^#]*\bid=([a-zA-Z0-9_-]+)/i);
+    if (gdOpen) {
+        return `https://drive.google.com/uc?export=download&id=${gdOpen[1]}`;
+    }
+
+    // 3. Dropbox share link -> direct dl=1
+    if (/^https?:\/\/(www\.)?dropbox\.com\//i.test(url)) {
+        try {
+            const parsed = new URL(url);
+            parsed.searchParams.set('dl', '1');
+            return parsed.toString();
+        } catch {}
+    }
+
+    // 4. GitHub blob -> raw.githubusercontent.com
+    const ghBlob = url.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/(.+)$/i);
+    if (ghBlob) {
+        return `https://raw.githubusercontent.com/${ghBlob[1]}/${ghBlob[2]}/${ghBlob[3]}`;
+    }
+
+    // 5. GitLab blob -> raw
+    const glBlob = url.match(/^https?:\/\/gitlab\.com\/(.+)\/-\/blob\/(.+)$/i);
+    if (glBlob) {
+        return `https://gitlab.com/${glBlob[1]}/-/raw/${glBlob[2]}`;
+    }
+
+    // 6. Pixeldrain page -> direct API file link
+    const pdMatch = url.match(/^https?:\/\/pixeldrain\.com\/u\/([a-zA-Z0-9_-]+)/i);
+    if (pdMatch) {
+        return `https://pixeldrain.com/api/file/${pdMatch[1]}`;
+    }
+
+    return url;
+}
+
+function isHtmlBuffer(buf) {
+    if (!buf || buf.length < 10) return false;
+    const head = buf.subarray(0, 160).toString('utf8').trimStart().toLowerCase();
+    return (
+        head.startsWith('<!doctype') ||
+        head.startsWith('<html') ||
+        head.startsWith('<head') ||
+        head.startsWith('<body') ||
+        head.startsWith('<script')
+    );
+}
+
+function extractGDriveConfirmUrl(html) {
+    const text = String(html || '');
+    const formMatch = text.match(/<form[^>]+id=["']download-form["'][^>]+action=["']([^"']+)["'][^>]*>([\s\S]*?)<\/form>/i);
+    if (formMatch) {
+        try {
+            const u = new URL(formMatch[1]);
+            const inputs = [...formMatch[2].matchAll(/<input[^>]+name=["']([^"']+)["'][^>]+value=["']([^"']*)["']/gi)];
+            for (const m of inputs) {
+                u.searchParams.set(m[1], m[2]);
+            }
+            return u.toString();
+        } catch {}
+    }
+    const hrefMatch = text.match(/href=["']([^"']*confirm=[^"']+)["']/i);
+    if (hrefMatch) {
+        const clean = hrefMatch[1].replace(/&amp;/g, '&');
+        return clean.startsWith('http') ? clean : `https://drive.google.com${clean}`;
+    }
+    return '';
+}
+
+function getOriginReferer(url) {
+    try {
+        return `${new URL(url).origin}/`;
+    } catch {
+        return '';
+    }
+}
+
+async function downloadMediaToBuffer(rawUrl, maxBytes = MAX_VIDEO_DL_BYTES) {
+    const url = normalizeMediaUrl(rawUrl);
+    if (!url) throw new Error('Invalid media URL');
+
+    const baseHeaders = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Accept': '*/*',
+        'Accept-Encoding': 'identity'
+    };
+
+    const fetchOnce = async (targetUrl, extraHeaders = {}) => {
+        const res = await axios.get(targetUrl, {
+            responseType: 'arraybuffer',
+            maxRedirects: 10,
+            timeout: 45000,
+            maxContentLength: maxBytes,
+            maxBodyLength: maxBytes,
+            headers: { ...baseHeaders, ...extraHeaders }
+        });
+        const buf = Buffer.isBuffer(res.data) ? res.data : Buffer.from(res.data);
+        res.data = null;
+        return {
+            buffer: buf,
+            contentType: String(res.headers['content-type'] || '').toLowerCase(),
+            finalUrl: res.request?.res?.responseUrl || targetUrl
+        };
+    };
+
+    let result;
+    try {
+        result = await fetchOnce(url);
+    } catch (err) {
+        const status = err?.response?.status;
+        if (status === 403 || status === 401) {
+            const ref = getOriginReferer(url);
+            dlog('DL_RETRY', `HTTP ${status}, retry with Referer=${ref}`);
+            result = await fetchOnce(url, ref ? { Referer: ref } : {});
+        } else {
+            throw err;
+        }
+    }
+
+    // Handle Google Drive virus-scan HTML confirm page automatically
+    if (
+        (result.contentType.includes('text/html') || isHtmlBuffer(result.buffer)) &&
+        /drive\.(google|usercontent\.google)\.com/i.test(result.finalUrl)
+    ) {
+        const confirmUrl = extractGDriveConfirmUrl(result.buffer.toString('utf8'));
+        if (confirmUrl) {
+            dlog('DL_GDRIVE', `following confirm url`);
+            result = await fetchOnce(confirmUrl);
+        }
+    }
+
+    return result;
+}
+
+// Fetch up to 256 KB only (keeps RAM tiny on large remote files) for type detection
+async function downloadPartialSample(rawUrl, maxSampleBytes = 256 * 1024) {
+    const url = normalizeMediaUrl(rawUrl);
+    if (!url) throw new Error('Invalid media URL');
+
+    const controller = new AbortController();
+    const res = await axios.get(url, {
+        responseType: 'stream',
+        maxRedirects: 10,
+        timeout: 15000,
+        signal: controller.signal,
+        headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'Accept': '*/*',
+            'Accept-Encoding': 'identity',
+            'Range': `bytes=0-${maxSampleBytes - 1}`
+        }
+    });
+
+    const contentType = String(res.headers['content-type'] || '').toLowerCase();
+    const finalUrl = res.request?.res?.responseUrl || url;
+    const chunks = [];
+    let total = 0;
+
+    const buffer = await new Promise((resolve, reject) => {
+        let settled = false;
+        const done = (buf) => {
+            if (settled) return;
+            settled = true;
+            resolve(buf);
+        };
+        const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            reject(err);
+        };
+
+        res.data.on('data', (chunk) => {
+            chunks.push(chunk);
+            total += chunk.length;
+            if (total >= maxSampleBytes) {
+                const out = Buffer.concat(chunks, total).subarray(0, maxSampleBytes);
+                try { res.data.destroy(); } catch {}
+                try { controller.abort(); } catch {}
+                done(out);
+            }
+        });
+        res.data.on('end', () => done(Buffer.concat(chunks)));
+        res.data.on('error', (err) => {
+            if (total > 0) done(Buffer.concat(chunks));
+            else fail(err);
+        });
+    });
+
+    return { buffer, contentType, finalUrl };
+}
+
+// ==========================================
+// 🔍 MAGIC-BYTE & FFMPEG MEDIA PROBE
+// ==========================================
+function isMp4CompatibleContainer(buf) {
+    if (!buf || buf.length < 12) return false;
+    if (buf.subarray(4, 8).toString('latin1') !== 'ftyp') return false;
+    const brand = buf.subarray(8, 12).toString('latin1');
+    // QuickTime .mov ('qt  ') and audio-only brands should be remuxed/converted
+    if (brand === 'qt  ' || /^M4A |^M4B |^F4A /i.test(brand)) return false;
+    return true;
+}
+
+function detectKindByMagic(buf) {
+    if (!buf || buf.length < 12) return null;
+
+    if (isHtmlBuffer(buf)) return 'html';
+
+    // Images
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image';
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image';
+    if (buf.subarray(0, 4).toString('latin1') === 'GIF8') return 'image';
+    if (buf[0] === 0x42 && buf[1] === 0x4d) return 'image';
+    if (
+        buf.subarray(0, 4).toString('latin1') === 'RIFF' &&
+        buf.subarray(8, 12).toString('latin1') === 'WEBP'
+    ) {
+        return 'webp';
+    }
+
+    // RIFF WAVE / AVI
+    if (buf.subarray(0, 4).toString('latin1') === 'RIFF') {
+        const form = buf.subarray(8, 12).toString('latin1');
+        if (form === 'WAVE') return 'audio';
+        if (form === 'AVI ') return 'video';
+    }
+
+    // Pure Audio signatures
+    const ascii4 = buf.subarray(0, 4).toString('latin1');
+    if (ascii4 === 'OggS' || ascii4 === 'fLaC' || ascii4 === 'MThd') return 'audio';
+    if (buf.subarray(0, 5).toString('latin1') === '#!AMR') return 'audio';
+    if (buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) return 'audio'; // ID3 (MP3/MPEG audio)
+
+    // MPEG-PS / MPEG-TS containers (probe via ffmpeg to know video vs audio-only)
+    if (buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && (buf[3] === 0xba || buf[3] === 0xb3)) {
+        return 'mpeg_container';
+    }
+    if (buf.length > 376 && buf[0] === 0x47 && buf[188] === 0x47 && buf[376] === 0x47) {
+        return 'mpeg_container';
+    }
+
+    // Raw MPEG audio frame header (MP3/MP2/MP1 - Catbox often labels these .mpeg!)
+    if (
+        buf[0] === 0xff &&
+        (buf[1] & 0xe0) === 0xe0 &&
+        (buf[1] & 0x18) !== 0x08 && // version != reserved
+        (buf[1] & 0x06) !== 0x00 && // layer != reserved
+        (buf[2] & 0xf0) !== 0xf0 && // bitrate != invalid
+        (buf[2] & 0x0c) !== 0x0c    // samplerate != reserved
+    ) {
+        return 'audio';
+    }
+
+    // MP4 / M4A / MOV family
+    if (buf.subarray(4, 8).toString('latin1') === 'ftyp') {
+        const brand = buf.subarray(8, 12).toString('latin1');
+        if (/^(M4A |M4B |F4A )/i.test(brand)) return 'audio';
+        return 'mp4_family';
+    }
+
+    // WebM / MKV
+    if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+        return 'ebml_container';
+    }
+
+    // FLV
+    if (buf[0] === 0x46 && buf[1] === 0x4c && buf[2] === 0x56) return 'video';
+
+    return null;
+}
+
+function parseDurationSeconds(stderr) {
+    const txt = String(stderr || '');
+    const durMatch = txt.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/i);
+    if (durMatch) {
+        return Math.max(
+            1,
+            Math.round(
+                parseInt(durMatch[1], 10) * 3600 +
+                parseInt(durMatch[2], 10) * 60 +
+                parseFloat(durMatch[3])
+            )
+        );
+    }
+    const timeMatches = [...txt.matchAll(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/gi)];
+    if (timeMatches.length) {
+        const m = timeMatches[timeMatches.length - 1];
+        return Math.max(
+            1,
+            Math.round(
+                parseInt(m[1], 10) * 3600 +
+                parseInt(m[2], 10) * 60 +
+                parseFloat(m[3])
+            )
+        );
+    }
+    return 0;
+}
+
+function parseMediaInfoFromStderr(stderr) {
+    const txt = String(stderr || '');
+    const lines = txt.split(/\r?\n/);
+    let hasVideo = false;
+    let hasAudio = false;
+    let videoCodec = '';
+    let audioCodec = '';
+    let videoLine = '';
+
+    for (const line of lines) {
+        const vm = line.match(/Stream\s+#\d+:\d+.*?:\s*Video:\s*([a-z0-9_]+)/i);
+        if (vm) {
+            const codec = vm[1].toLowerCase();
+            const isAttachedPic = /\(attached pic\)/i.test(line);
+            const isStaticImg = /^(mjpeg|png|bmp|webp)$/i.test(codec) && !/\b\d+(?:\.\d+)?\s*fps\b/i.test(line);
+            if (!isAttachedPic && !isStaticImg && !hasVideo) {
+                hasVideo = true;
+                videoCodec = codec;
+                videoLine = line;
+            }
+            continue;
+        }
+        const am = line.match(/Stream\s+#\d+:\d+.*?:\s*Audio:\s*([a-z0-9_]+)/i);
+        if (am && !hasAudio) {
+            hasAudio = true;
+            audioCodec = am[1].toLowerCase();
+        }
+    }
+
+    return {
+        hasVideo,
+        hasAudio,
+        videoCodec,
+        audioCodec,
+        videoLine,
+        seconds: parseDurationSeconds(txt)
+    };
+}
+
+async function runFfmpegProbeFile(filePath) {
+    try {
+        const { stderr } = await execFileAsync(
+            FFMPEG_BIN,
+            ['-hide_banner', '-i', filePath],
+            { timeout: 15000, maxBuffer: 2 * 1024 * 1024 }
+        );
+        return parseMediaInfoFromStderr(stderr);
+    } catch (err) {
+        // ffmpeg -i without output always exits non-zero; stderr contains stream info
+        return parseMediaInfoFromStderr(err?.stderr || '');
+    }
+}
+
+async function probeMediaBuffer(buf, contentType = '', url = '', hintType = '') {
+    const ct = String(contentType || '').toLowerCase();
+    const magic = detectKindByMagic(buf);
+
+    if (magic === 'html') return { kind: 'html', info: null };
+    if (magic === 'image') return { kind: 'image', info: null };
+    if (magic === 'webp') {
+        return { kind: hintType === 'sticker' || STICKER_EXT_RE.test(url) ? 'sticker' : 'image', info: null };
+    }
+
+    // Fast path for unambiguous pure-audio magic
+    if (magic === 'audio' && !VIDEO_EXT_RE.test(url)) {
+        return { kind: 'audio', info: null };
+    }
+
+    // Probe container accurately with ffmpeg for mpeg/mp4/webm/mkv/unknown
+    let info = null;
+    if (buf && buf.length >= 128) {
+        const tmpDir = await getSafeTmpDir();
+        const probePath = path.join(tmpDir, `mprobe_${Date.now()}_${Math.floor(Math.random() * 10000)}.bin`);
+        try {
+            await fs.writeFile(probePath, buf);
+            info = await runFfmpegProbeFile(probePath);
+        } catch (err) {
+            derr('PROBE', err);
+        } finally {
+            await fs.remove(probePath).catch(() => {});
+        }
+    }
+
+    if (info?.hasVideo) {
+        if (/^(mjpeg|png|bmp|webp)$/i.test(info.videoCodec) && !info.hasAudio && info.seconds <= 1) {
+            return { kind: 'image', info };
+        }
+        return { kind: 'video', info };
+    }
+    if (info?.hasAudio) {
+        return { kind: 'audio', info };
+    }
+
+    // Fallback hints if ffmpeg couldn't determine from partial chunk
+    if (magic === 'mp4_family' || magic === 'video') return { kind: 'video', info };
+    if (AUDIO_EXT_RE.test(url) || ct.startsWith('audio/')) return { kind: 'audio', info };
+    if (VIDEO_EXT_RE.test(url) || (ct.startsWith('video/') && !/mpeg|mpg/i.test(ct))) return { kind: 'video', info };
+    if (STICKER_EXT_RE.test(url) || ct.includes('webp')) return { kind: 'sticker', info };
+    if (IMAGE_EXT_RE.test(url) || ct.startsWith('image/')) return { kind: 'image', info };
+    if (magic === 'audio') return { kind: 'audio', info };
+
+    return { kind: hintType || 'unknown', info };
+}
+
+// ==========================================
+// 🎵 AUDIO CONVERSION (Opus PTT + Waveform, MP3 Fallback)
+// ==========================================
 function buildWaveform64(pcmBuf, totalSamples) {
     const bars = 64;
     const blockSize = Math.max(1, Math.floor(totalSamples / bars));
@@ -354,49 +806,26 @@ function buildWaveform64(pcmBuf, totalSamples) {
     return bytes;
 }
 
-function parseDurationSeconds(stderr) {
-    const txt = String(stderr || '');
-    const durMatch = txt.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/i);
-    if (durMatch) {
-        return Math.max(
-            1,
-            Math.round(
-                parseInt(durMatch[1], 10) * 3600 +
-                parseInt(durMatch[2], 10) * 60 +
-                parseFloat(durMatch[3])
-            )
-        );
-    }
-    const timeMatches = [...txt.matchAll(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/gi)];
-    if (timeMatches.length) {
-        const m = timeMatches[timeMatches.length - 1];
-        return Math.max(
-            1,
-            Math.round(
-                parseInt(m[1], 10) * 3600 +
-                parseInt(m[2], 10) * 60 +
-                parseFloat(m[3])
-            )
-        );
-    }
-    return 0;
-}
-
-// Convert audio to OGG Opus PTT + optionally compute real 64-bar waveform & exact duration
+// Convert any audio (including .mpeg, .mpga, .mp2, .wav, .m4a, .flac, etc.) to OGG Opus PTT + 64-bar waveform
 async function analyzeAudioAndConvert(inputBuffer, withWave = true) {
+    const tmpDir = await getSafeTmpDir();
     const id = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
-    const inPath = path.join(os.tmpdir(), `mention_in_${id}.audio`);
-    const outPath = path.join(os.tmpdir(), `mention_out_${id}.ogg`);
+    const inPath = path.join(tmpDir, `mention_in_${id}.audio`);
+    const outPath = path.join(tmpDir, `mention_out_${id}.ogg`);
 
     try {
         await fs.writeFile(inPath, inputBuffer);
-        dlog('FFMPEG', `start bin=${FFMPEG_BIN} | inBytes=${inputBuffer.length}`);
+        dlog('FFMPEG_AUDIO', `start bin=${FFMPEG_BIN} | inBytes=${inputBuffer.length}`);
 
         const { stderr } = await execFileAsync(
             FFMPEG_BIN,
             [
-                '-y', '-i', inPath,
+                '-y',
+                '-fflags', '+genpts+discardcorrupt',
+                '-err_detect', 'ignore_err',
+                '-i', inPath,
                 '-vn',
+                '-map', '0:a:0',
                 '-c:a', 'libopus',
                 '-b:a', '48k',
                 '-ar', '48000',
@@ -404,7 +833,7 @@ async function analyzeAudioAndConvert(inputBuffer, withWave = true) {
                 '-f', 'ogg',
                 outPath
             ],
-            { timeout: 25000 }
+            { timeout: 30000, maxBuffer: 2 * 1024 * 1024 }
         );
 
         const outBuf = await fs.readFile(outPath);
@@ -445,8 +874,158 @@ async function analyzeAudioAndConvert(inputBuffer, withWave = true) {
             }
         }
 
-        dlog('FFMPEG', `done outBytes=${outBuf.length} | seconds=${seconds} | hasWave=${Boolean(waveform)}`);
+        dlog('FFMPEG_AUDIO', `done outBytes=${outBuf.length} | seconds=${seconds} | hasWave=${Boolean(waveform)}`);
         return { buffer: outBuf, seconds, waveform };
+    } finally {
+        await fs.remove(inPath).catch(() => {});
+        await fs.remove(outPath).catch(() => {});
+    }
+}
+
+// Convert any audio (including .mpeg, .mpg, .mpga, .mp2, .wav, .m4a, etc.) to clean standard MP3
+async function convertAudioToMp3(inputBuffer) {
+    const tmpDir = await getSafeTmpDir();
+    const id = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+    const inPath = path.join(tmpDir, `mmp3_in_${id}.audio`);
+    const outPath = path.join(tmpDir, `mmp3_out_${id}.mp3`);
+
+    try {
+        await fs.writeFile(inPath, inputBuffer);
+        const { stderr } = await execFileAsync(
+            FFMPEG_BIN,
+            [
+                '-y',
+                '-fflags', '+genpts+discardcorrupt',
+                '-err_detect', 'ignore_err',
+                '-i', inPath,
+                '-vn',
+                '-map', '0:a:0',
+                '-c:a', 'libmp3lame',
+                '-b:a', '128k',
+                '-ar', '44100',
+                '-ac', '2',
+                '-f', 'mp3',
+                outPath
+            ],
+            { timeout: 30000, maxBuffer: 2 * 1024 * 1024 }
+        );
+        const outBuf = await fs.readFile(outPath);
+        const seconds = parseDurationSeconds(stderr);
+        dlog('FFMPEG_MP3', `done outBytes=${outBuf.length} | seconds=${seconds}`);
+        return { buffer: outBuf, seconds };
+    } finally {
+        await fs.remove(inPath).catch(() => {});
+        await fs.remove(outPath).catch(() => {});
+    }
+}
+
+// ==========================================
+// 🎬 VIDEO & IMAGE CONVERSION (Low-RAM MP4 / JPEG)
+// ==========================================
+async function convertVideoToMp4(inputBuffer, knownInfo = null) {
+    const tmpDir = await getSafeTmpDir();
+    const id = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+    const inPath = path.join(tmpDir, `mvid_in_${id}.bin`);
+    const outPath = path.join(tmpDir, `mvid_out_${id}.mp4`);
+
+    try {
+        await fs.writeFile(inPath, inputBuffer);
+        const info = knownInfo || (await runFfmpegProbeFile(inPath));
+        const isCleanMp4 = isMp4CompatibleContainer(inputBuffer);
+        const isH264 = info.videoCodec === 'h264';
+        const isAacOrSilent = !info.hasAudio || info.audioCodec === 'aac';
+        const isYuv420 = /(yuv420p|yuvj420p)/i.test(info.videoLine || '');
+
+        // Fast path: already WhatsApp-ready MP4 (H.264 + AAC/silent)
+        if (isCleanMp4 && isH264 && isAacOrSilent) {
+            dlog('FFMPEG_VID', `already clean H.264 MP4 (${inputBuffer.length}B)`);
+            return { buffer: inputBuffer, seconds: info.seconds || 0 };
+        }
+
+        // Fast remux path: H.264 inside MKV/MOV/AVI/TS/FLV/MPEG -> copy video stream to MP4 (tiny RAM)
+        if (isH264 && isYuv420) {
+            try {
+                dlog('FFMPEG_VID', `remux H.264 -> MP4 (audio=${info.audioCodec || 'none'})`);
+                await execFileAsync(
+                    FFMPEG_BIN,
+                    [
+                        '-y',
+                        '-fflags', '+genpts+discardcorrupt',
+                        '-err_detect', 'ignore_err',
+                        '-i', inPath,
+                        '-map', '0:v:0',
+                        '-map', '0:a:0?',
+                        '-c:v', 'copy',
+                        ...(isAacOrSilent
+                            ? ['-c:a', 'copy']
+                            : ['-c:a', 'aac', '-b:a', '96k', '-ac', '2', '-ar', '44100']),
+                        '-movflags', '+faststart',
+                        '-f', 'mp4',
+                        outPath
+                    ],
+                    { timeout: 30000, maxBuffer: 2 * 1024 * 1024 }
+                );
+                const remuxed = await fs.readFile(outPath);
+                if (remuxed.length > 1024) {
+                    dlog('FFMPEG_VID', `remux OK -> ${remuxed.length}B`);
+                    return { buffer: remuxed, seconds: info.seconds || 0 };
+                }
+            } catch (rmErr) {
+                derr('FFMPEG_REMUX', rmErr);
+            }
+        }
+
+        // Full low-RAM transcode path for VP8/VP9/HEVC/MPEG-2/XviD/WMV/etc.
+        dlog('FFMPEG_VID', `transcode ${info.videoCodec || 'unknown'} -> H.264 MP4`);
+        await execFileAsync(
+            FFMPEG_BIN,
+            [
+                '-y',
+                '-fflags', '+genpts+discardcorrupt',
+                '-err_detect', 'ignore_err',
+                '-i', inPath,
+                '-map', '0:v:0',
+                '-map', '0:a:0?',
+                '-c:v', 'libx264',
+                '-preset', 'ultrafast',
+                '-crf', '28',
+                '-threads', '1',
+                '-vf', 'scale=trunc(min(640\\,iw)/2)*2:-2',
+                '-pix_fmt', 'yuv420p',
+                '-c:a', 'aac',
+                '-b:a', '96k',
+                '-ac', '2',
+                '-ar', '44100',
+                '-movflags', '+faststart',
+                '-f', 'mp4',
+                outPath
+            ],
+            { timeout: 55000, maxBuffer: 2 * 1024 * 1024 }
+        );
+
+        const outBuf = await fs.readFile(outPath);
+        dlog('FFMPEG_VID', `transcode OK -> ${outBuf.length}B`);
+        return { buffer: outBuf, seconds: info.seconds || 0 };
+    } finally {
+        await fs.remove(inPath).catch(() => {});
+        await fs.remove(outPath).catch(() => {});
+    }
+}
+
+async function convertImageToJpeg(inputBuffer) {
+    const tmpDir = await getSafeTmpDir();
+    const id = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+    const inPath = path.join(tmpDir, `mimg_in_${id}.img`);
+    const outPath = path.join(tmpDir, `mimg_out_${id}.jpg`);
+
+    try {
+        await fs.writeFile(inPath, inputBuffer);
+        await execFileAsync(
+            FFMPEG_BIN,
+            ['-y', '-i', inPath, '-frames:v', '1', '-q:v', '4', outPath],
+            { timeout: 15000, maxBuffer: 2 * 1024 * 1024 }
+        );
+        return await fs.readFile(outPath);
     } finally {
         await fs.remove(inPath).catch(() => {});
         await fs.remove(outPath).catch(() => {});
@@ -455,9 +1034,10 @@ async function analyzeAudioAndConvert(inputBuffer, withWave = true) {
 
 // Resize any image to a tiny 160x160 square JPEG (~6-12 KB) to save RAM & render cleanly
 async function resizeThumbToJpeg(inputBuffer) {
+    const tmpDir = await getSafeTmpDir();
     const id = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
-    const inPath = path.join(os.tmpdir(), `mthumb_in_${id}.img`);
-    const outPath = path.join(os.tmpdir(), `mthumb_out_${id}.jpg`);
+    const inPath = path.join(tmpDir, `mthumb_in_${id}.img`);
+    const outPath = path.join(tmpDir, `mthumb_out_${id}.jpg`);
 
     try {
         await fs.writeFile(inPath, inputBuffer);
@@ -470,7 +1050,7 @@ async function resizeThumbToJpeg(inputBuffer) {
                 '-frames:v', '1',
                 outPath
             ],
-            { timeout: 15000 }
+            { timeout: 15000, maxBuffer: 2 * 1024 * 1024 }
         );
         const jpg = await fs.readFile(outPath);
         dlog('THUMB', `resized ${inputBuffer.length}B -> ${jpg.length}B`);
@@ -487,7 +1067,7 @@ function getEffectiveThumbUrl() {
     if (raw.toLowerCase() === 'auto') {
         return config?.settings?.menuImage || DEFAULT_THUMB_URL;
     }
-    return raw;
+    return normalizeMediaUrl(raw);
 }
 
 async function resolveThumbBuffer() {
@@ -501,19 +1081,14 @@ async function resolveThumbBuffer() {
 
     try {
         dlog('THUMB', `GET ${thumbUrl}`);
-        const res = await axios.get(thumbUrl, {
-            responseType: 'arraybuffer',
-            timeout: 15000,
-            headers: { 'User-Agent': 'Mozilla/5.0' }
-        });
-        const rawBuf = Buffer.from(res.data);
+        const { buffer: rawBuf } = await downloadMediaToBuffer(thumbUrl, MAX_IMAGE_DL_BYTES);
 
         let finalBuf = null;
         try {
             finalBuf = await resizeThumbToJpeg(rawBuf);
         } catch (rErr) {
             derr('THUMB_RESIZE', rErr);
-            if (rawBuf.length <= 100 * 1024) {
+            if (rawBuf.length <= 100 * 1024 && !isHtmlBuffer(rawBuf)) {
                 finalBuf = rawBuf;
             }
         }
@@ -642,20 +1217,6 @@ async function buildCardDecoration(sock, realQuotedMsg) {
     };
 }
 
-function getFallbackAudioMime(url, contentType = '') {
-    const ct = String(contentType || '').toLowerCase();
-    if (ct.includes('ogg') || ct.includes('opus') || /\.(ogg|opus)(\?|$)/i.test(url)) {
-        return { mimetype: 'audio/ogg; codecs=opus', ptt: true };
-    }
-    if (ct.includes('mp4') || ct.includes('m4a') || ct.includes('aac') || /\.(m4a|aac)(\?|$)/i.test(url)) {
-        return { mimetype: 'audio/mp4', ptt: false };
-    }
-    if (ct.includes('wav') || /\.wav(\?|$)/i.test(url)) {
-        return { mimetype: 'audio/wav', ptt: false };
-    }
-    return { mimetype: 'audio/mpeg', ptt: false };
-}
-
 async function sendWithCardFallback(sock, from, msgContent, quotedMsg) {
     const deco = await buildCardDecoration(sock, quotedMsg).catch((err) => {
         derr('CARD_BUILD', err);
@@ -676,131 +1237,198 @@ async function sendWithCardFallback(sock, from, msgContent, quotedMsg) {
     }
 }
 
+async function sendAudioFromBuffer(sock, from, rawBuf, quotedMsg) {
+    let content;
+    try {
+        const converted = await analyzeAudioAndConvert(rawBuf, mentionCfg.wave);
+        content = {
+            audio: converted.buffer,
+            mimetype: 'audio/ogg; codecs=opus',
+            ptt: true,
+            ...(converted.seconds > 0 ? { seconds: converted.seconds } : {}),
+            ...(converted.waveform ? { waveform: converted.waveform } : {})
+        };
+    } catch (opusErr) {
+        derr('FFMPEG_OPUS', opusErr);
+        // Convert .mpeg / any audio cleanly to real MP3 instead of sending raw incompatible bytes
+        const mp3 = await convertAudioToMp3(rawBuf);
+        content = {
+            audio: mp3.buffer,
+            mimetype: 'audio/mpeg',
+            ptt: false,
+            fileName: 'mention.mp3',
+            ...(mp3.seconds > 0 ? { seconds: mp3.seconds } : {})
+        };
+    }
+
+    const sent = await sendWithCardFallback(sock, from, content, quotedMsg);
+    dlog('SEND_OK', `audio sent msgId=${sent?.key?.id || 'unknown'} | mime=${content.mimetype}`);
+    return sent;
+}
+
+async function sendVideoFromBuffer(sock, from, rawBuf, knownInfo, caption, quotedMsg) {
+    const isPtv = Boolean(mentionCfg.ptv);
+    let mp4Buf = rawBuf;
+    let seconds = knownInfo?.seconds || 0;
+
+    try {
+        const converted = await convertVideoToMp4(rawBuf, knownInfo);
+        mp4Buf = converted.buffer;
+        seconds = converted.seconds || seconds;
+    } catch (convErr) {
+        derr('FFMPEG_VID', convErr);
+    }
+
+    const videoPayload = {
+        video: mp4Buf,
+        mimetype: 'video/mp4',
+        ...(seconds > 0 ? { seconds } : {}),
+        ...(isPtv
+            ? { ptv: true }
+            : (caption ? { caption } : {}))
+    };
+
+    let sent;
+    try {
+        sent = await sendWithCardFallback(sock, from, videoPayload, quotedMsg);
+    } catch (vErr) {
+        if (isPtv) {
+            derr('SEND_PTV', vErr);
+            sent = await sendWithCardFallback(
+                sock,
+                from,
+                {
+                    video: mp4Buf,
+                    mimetype: 'video/mp4',
+                    ...(seconds > 0 ? { seconds } : {}),
+                    ...(caption ? { caption } : {})
+                },
+                quotedMsg
+            );
+        } else {
+            throw vErr;
+        }
+    }
+    dlog('SEND_OK', `video sent (ptv=${isPtv}) msgId=${sent?.key?.id || 'unknown'}`);
+    return sent;
+}
+
+async function sendImageFromBuffer(sock, from, rawBuf, caption, quotedMsg) {
+    let imgBuf = rawBuf;
+    const isStdImg =
+        (rawBuf[0] === 0xff && rawBuf[1] === 0xd8 && rawBuf[2] === 0xff) ||
+        (rawBuf[0] === 0x89 && rawBuf[1] === 0x50 && rawBuf[2] === 0x4e && rawBuf[3] === 0x47) ||
+        rawBuf.subarray(0, 4).toString('latin1') === 'GIF8';
+
+    if (!isStdImg) {
+        try {
+            imgBuf = await convertImageToJpeg(rawBuf);
+        } catch (imgErr) {
+            derr('FFMPEG_IMG', imgErr);
+        }
+    }
+
+    const sent = await sendWithCardFallback(
+        sock,
+        from,
+        {
+            image: imgBuf,
+            ...(caption ? { caption } : {})
+        },
+        quotedMsg
+    );
+    dlog('SEND_OK', `image sent msgId=${sent?.key?.id || 'unknown'}`);
+    return sent;
+}
+
 async function sendChosenItem(sock, from, chosen, quotedMsg) {
-    const itemUrl = chosen.url || chosen.mediaUrl || '';
+    const rawUrl = chosen.url || chosen.mediaUrl || '';
+    const itemUrl = normalizeMediaUrl(rawUrl);
     dlog('SEND', `type=${chosen.type} | url=${itemUrl || 'none'} | hasText=${Boolean(chosen.text)}`);
 
-    if (chosen.type === 'audio' && itemUrl) {
-        let audioPayload = null;
-        let mime = 'audio/ogg; codecs=opus';
-        let ptt = true;
-        let seconds = 0;
-        let waveform = null;
+    if (itemUrl && ['audio', 'video', 'image', 'sticker'].includes(chosen.type)) {
+        const dlLimit = chosen.type === 'image' || chosen.type === 'sticker'
+            ? MAX_IMAGE_DL_BYTES
+            : MAX_VIDEO_DL_BYTES;
 
         try {
-            dlog('AUDIO_DL', `GET ${itemUrl}`);
-            const res = await axios.get(itemUrl, {
-                responseType: 'arraybuffer',
-                timeout: 30000,
-                headers: { 'User-Agent': 'Mozilla/5.0' }
-            });
-            const rawBuf = Buffer.from(res.data);
-            dlog('AUDIO_DL', `HTTP ${res.status} | ct=${res.headers['content-type']} | bytes=${rawBuf.length}`);
+            dlog('MEDIA_DL', `GET ${itemUrl}`);
+            const dl = await downloadMediaToBuffer(itemUrl, dlLimit);
+            const rawBuf = dl.buffer;
+            dlog('MEDIA_DL', `OK ct=${dl.contentType || 'none'} | bytes=${rawBuf.length}`);
 
-            try {
-                const converted = await analyzeAudioAndConvert(rawBuf, mentionCfg.wave);
-                audioPayload = converted.buffer;
-                seconds = converted.seconds;
-                waveform = converted.waveform;
-                mime = 'audio/ogg; codecs=opus';
-                ptt = true;
-            } catch (ffErr) {
-                derr('FFMPEG', ffErr);
-                const fb = getFallbackAudioMime(itemUrl, res.headers['content-type']);
-                audioPayload = rawBuf;
-                mime = fb.mimetype;
-                ptt = fb.ptt;
-                dlog('AUDIO_FALLBACK', `using raw buffer | mime=${mime} | ptt=${ptt}`);
+            const probed = await probeMediaBuffer(rawBuf, dl.contentType, dl.finalUrl || itemUrl, chosen.type);
+            dlog('MEDIA_PROBE', `saved=${chosen.type} -> detected=${probed.kind}`);
+
+            if (probed.kind === 'html') {
+                throw new Error('URL returned an HTML webpage instead of a direct media file');
             }
+
+            if (probed.kind === 'audio') {
+                return await sendAudioFromBuffer(sock, from, rawBuf, quotedMsg);
+            }
+            if (probed.kind === 'video') {
+                return await sendVideoFromBuffer(sock, from, rawBuf, probed.info, chosen.caption, quotedMsg);
+            }
+            if (probed.kind === 'sticker') {
+                const sent = await sendWithCardFallback(sock, from, { sticker: rawBuf }, quotedMsg);
+                dlog('SEND_OK', `sticker sent msgId=${sent?.key?.id || 'unknown'}`);
+                return sent;
+            }
+            if (probed.kind === 'image') {
+                return await sendImageFromBuffer(sock, from, rawBuf, chosen.caption, quotedMsg);
+            }
+
+            // Unknown fallback follows saved type
+            if (chosen.type === 'audio') {
+                return await sendAudioFromBuffer(sock, from, rawBuf, quotedMsg);
+            }
+            if (chosen.type === 'video') {
+                return await sendVideoFromBuffer(sock, from, rawBuf, probed.info, chosen.caption, quotedMsg);
+            }
+            if (chosen.type === 'sticker') {
+                return await sendWithCardFallback(sock, from, { sticker: rawBuf }, quotedMsg);
+            }
+            return await sendImageFromBuffer(sock, from, rawBuf, chosen.caption, quotedMsg);
         } catch (dlErr) {
-            derr('AUDIO_DL', dlErr);
-            const fb = getFallbackAudioMime(itemUrl);
-            audioPayload = { url: itemUrl };
-            mime = fb.mimetype;
-            ptt = fb.ptt;
-            dlog('AUDIO_FALLBACK', `using direct url | mime=${mime} | ptt=${ptt}`);
-        }
+            derr('MEDIA_DL', dlErr);
+            if (/HTML webpage/i.test(dlErr.message)) throw dlErr;
 
-        const content = {
-            audio: audioPayload,
-            mimetype: mime,
-            ptt,
-            ...(seconds > 0 ? { seconds } : {}),
-            ...(waveform ? { waveform } : {})
-        };
-
-        const sent = await sendWithCardFallback(sock, from, content, quotedMsg);
-        dlog('SEND_OK', `audio sent msgId=${sent?.key?.id || 'unknown'} | sec=${seconds} | wave=${Boolean(waveform)}`);
-        return sent;
-    }
-
-    if (chosen.type === 'image' && itemUrl) {
-        const sent = await sendWithCardFallback(
-            sock,
-            from,
-            {
-                image: { url: itemUrl },
-                ...(chosen.caption ? { caption: chosen.caption } : {})
-            },
-            quotedMsg
-        );
-        dlog('SEND_OK', `image sent msgId=${sent?.key?.id || 'unknown'}`);
-        return sent;
-    }
-
-    if (chosen.type === 'video' && itemUrl) {
-        const isPtv = Boolean(mentionCfg.ptv);
-        const videoPayload = {
-            video: { url: itemUrl },
-            mimetype: 'video/mp4',
-            ...(isPtv
-                ? { ptv: true }
-                : (chosen.caption ? { caption: chosen.caption } : {}))
-        };
-
-        let sent;
-        try {
-            sent = await sendWithCardFallback(sock, from, videoPayload, quotedMsg);
-        } catch (vErr) {
-            if (isPtv) {
-                derr('SEND_PTV', vErr);
-                // Fallback to normal video if WhatsApp/Baileys rejects PTV for this file/URL
-                sent = await sendWithCardFallback(
+            // Fallback to direct URL if download failed transiently
+            if (chosen.type === 'audio') {
+                return await sendWithCardFallback(
+                    sock,
+                    from,
+                    { audio: { url: itemUrl }, mimetype: 'audio/mpeg', ptt: false },
+                    quotedMsg
+                );
+            }
+            if (chosen.type === 'video') {
+                return await sendWithCardFallback(
                     sock,
                     from,
                     {
                         video: { url: itemUrl },
                         mimetype: 'video/mp4',
-                        ...(chosen.caption ? { caption: chosen.caption } : {})
+                        ...(mentionCfg.ptv ? { ptv: true } : (chosen.caption ? { caption: chosen.caption } : {}))
                     },
                     quotedMsg
                 );
-            } else {
-                throw vErr;
             }
+            if (chosen.type === 'sticker') {
+                return await sendWithCardFallback(sock, from, { sticker: { url: itemUrl } }, quotedMsg);
+            }
+            return await sendWithCardFallback(
+                sock,
+                from,
+                { image: { url: itemUrl }, ...(chosen.caption ? { caption: chosen.caption } : {}) },
+                quotedMsg
+            );
         }
-        dlog('SEND_OK', `video sent (ptv=${isPtv}) msgId=${sent?.key?.id || 'unknown'}`);
-        return sent;
-    }
-
-    if (chosen.type === 'sticker' && itemUrl) {
-        const sent = await sendWithCardFallback(
-            sock,
-            from,
-            { sticker: { url: itemUrl } },
-            quotedMsg
-        );
-        dlog('SEND_OK', `sticker sent msgId=${sent?.key?.id || 'unknown'}`);
-        return sent;
     }
 
     if (chosen.text) {
-        const sent = await sendWithCardFallback(
-            sock,
-            from,
-            { text: chosen.text },
-            quotedMsg
-        );
+        const sent = await sendWithCardFallback(sock, from, { text: chosen.text }, quotedMsg);
         dlog('SEND_OK', `text sent msgId=${sent?.key?.id || 'unknown'}`);
         return sent;
     }
@@ -809,13 +1437,103 @@ async function sendChosenItem(sock, from, chosen, quotedMsg) {
     return null;
 }
 
-// 5-Tier Uploader: Catbox -> Uguu -> Tmpfiles -> Litterbox -> ImgBB
+function parseRenderUploadResponse(data) {
+    const rawUrl =
+        data?.result?.url ||
+        (typeof data?.result === 'string' ? data.result : '') ||
+        data?.url ||
+        '';
+    if (data?.status !== false && typeof rawUrl === 'string' && /^https?:\/\//i.test(rawUrl.trim())) {
+        const finalUrl = normalizeMediaUrl(rawUrl.trim()) || rawUrl.trim();
+        return { url: finalUrl, host: 'Catbox' };
+    }
+    throw new Error(data?.error || 'No URL in Render upload response');
+}
+
+// Primary: Render /api/upload in Raw Binary mode (fallback to Base64 JSON on 400/415)
+async function uploadToRenderRelay(buffer, fileName, mimeType = 'application/octet-stream') {
+    if (!UPLOAD_API_URL || Date.now() < relayUnavailableUntil) return null;
+
+    const cleanMime = String(mimeType || 'application/octet-stream').split(';')[0].trim().toLowerCase() || 'application/octet-stream';
+    const safeName = path.basename(String(fileName || `mention_${Date.now()}.bin`)).replace(/["\r\n]/g, '_').trim();
+    const rawEndpoint = `${UPLOAD_API_URL}?filename=${encodeURIComponent(safeName)}`;
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+            dlog('UPLOAD', `try Render /api/upload (${safeName}, ${buffer.length}B) #${attempt}`);
+            const { data } = await axios.post(rawEndpoint, buffer, {
+                timeout: 35000,
+                maxBodyLength: 35 * 1024 * 1024,
+                maxContentLength: 5 * 1024 * 1024,
+                httpsAgent: ipv4Agent,
+                transformRequest: [(d) => d],
+                headers: {
+                    'Content-Type': cleanMime,
+                    'Content-Length': buffer.length,
+                    'User-Agent': 'Mozilla/5.0'
+                }
+            });
+            return parseRenderUploadResponse(data);
+        } catch (err) {
+            const status = err?.response?.status;
+            derr(`UPLOAD_RENDER#${attempt}`, err);
+
+            if (status === 404 || status === 405) {
+                relayUnavailableUntil = Date.now() + 10 * 60 * 1000;
+                return null;
+            }
+            if (status === 413) {
+                return null;
+            }
+            if (status === 400 || status === 415) {
+                try {
+                    const { data } = await axios.post(
+                        UPLOAD_API_URL,
+                        {
+                            base64: buffer.toString('base64'),
+                            filename: safeName,
+                            mime: cleanMime
+                        },
+                        {
+                            timeout: 35000,
+                            maxBodyLength: 35 * 1024 * 1024,
+                            maxContentLength: 5 * 1024 * 1024,
+                            httpsAgent: ipv4Agent,
+                            headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0' }
+                        }
+                    );
+                    return parseRenderUploadResponse(data);
+                } catch (err2) {
+                    derr('UPLOAD_RENDER_JSON', err2);
+                    return null;
+                }
+            }
+            const retryable = !status || status === 502 || status === 503 || status === 504;
+            if (attempt === 1 && retryable) {
+                await sleep(1500);
+                continue;
+            }
+            return null;
+        }
+    }
+
+    return null;
+}
+
+// 6-Tier Uploader: Render /api/upload -> Catbox -> Uguu -> Tmpfiles -> Litterbox -> ImgBB
 async function uploadMediaBuffer(buffer, fileName, mime) {
     const blob = new Blob([buffer], { type: mime || 'application/octet-stream' });
     const isImage = /\.(jpe?g|png|webp|gif|bmp)$/i.test(fileName);
     const errors = [];
 
-    // 1. Catbox
+    // 1. Render /api/upload Relay (Catbox -> Uguu)
+    const relayRes = await uploadToRenderRelay(buffer, fileName, mime);
+    if (relayRes?.url) {
+        dlog('UPLOAD', `Render relay OK -> ${relayRes.url}`);
+        return relayRes;
+    }
+
+    // 2. Catbox
     try {
         dlog('UPLOAD', `try Catbox (${fileName}, ${buffer.length}B)`);
         const form = new FormData();
@@ -838,7 +1556,7 @@ async function uploadMediaBuffer(buffer, fileName, mime) {
         derr('UPLOAD_CATBOX', e);
     }
 
-    // 2. Uguu
+    // 3. Uguu
     try {
         dlog('UPLOAD', 'try Uguu');
         const form = new FormData();
@@ -860,7 +1578,7 @@ async function uploadMediaBuffer(buffer, fileName, mime) {
         derr('UPLOAD_UGUU', e);
     }
 
-    // 3. Tmpfiles
+    // 4. Tmpfiles
     try {
         dlog('UPLOAD', 'try Tmpfiles');
         const form = new FormData();
@@ -885,7 +1603,7 @@ async function uploadMediaBuffer(buffer, fileName, mime) {
         derr('UPLOAD_TMPFILES', e);
     }
 
-    // 4. Litterbox (72h)
+    // 5. Litterbox (72h)
     try {
         dlog('UPLOAD', 'try Litterbox');
         const form = new FormData();
@@ -909,7 +1627,7 @@ async function uploadMediaBuffer(buffer, fileName, mime) {
         derr('UPLOAD_LITTERBOX', e);
     }
 
-    // 5. ImgBB (Images only)
+    // 6. ImgBB (Images only)
     if (isImage && IMGBB_KEY) {
         try {
             dlog('UPLOAD', 'try ImgBB');
@@ -938,52 +1656,110 @@ async function uploadMediaBuffer(buffer, fileName, mime) {
 }
 
 async function detectItemFromUrl(rawUrl, extraCap = '') {
-    const cleanUrl = rawUrl.replace(/[,;]+$/, '').trim();
-    if (!/^https?:\/\/\S+/i.test(cleanUrl)) return null;
+    const cleanUrl = normalizeMediaUrl(rawUrl);
+    if (!cleanUrl) return null;
 
-    if (/\.(ogg|opus|mp3|m4a|wav|aac)(\?|$)/i.test(cleanUrl)) {
-        return { type: 'audio', url: cleanUrl, label: 'Voice URL' };
+    // Unambiguous extensions (fast path)
+    if (AUDIO_EXT_RE.test(cleanUrl)) {
+        return { type: 'audio', url: cleanUrl, label: 'Audio URL' };
     }
-    if (/\.(mp4|mov|webm|mkv)(\?|$)/i.test(cleanUrl)) {
+    if (VIDEO_EXT_RE.test(cleanUrl)) {
         return { type: 'video', url: cleanUrl, caption: extraCap, label: 'Video URL' };
     }
-    if (/\.(webp)(\?|$)/i.test(cleanUrl)) {
+    if (STICKER_EXT_RE.test(cleanUrl)) {
         return { type: 'sticker', url: cleanUrl, label: 'Sticker URL' };
     }
-    if (/\.(jpe?g|png|gif)(\?|$)/i.test(cleanUrl)) {
+    if (IMAGE_EXT_RE.test(cleanUrl)) {
         return { type: 'image', url: cleanUrl, caption: extraCap, label: 'Image URL' };
     }
 
+    // Ambiguous (.mpeg, .mpg, .webm, .3gp) or extensionless URLs -> HEAD + partial magic/ffmpeg probe
+    let headCt = '';
     try {
         const head = await axios.head(cleanUrl, {
+            maxRedirects: 10,
             timeout: 10000,
             headers: { 'User-Agent': 'Mozilla/5.0' }
         });
-        const ct = String(head.headers['content-type'] || '').toLowerCase();
-        if (ct.includes('audio')) return { type: 'audio', url: cleanUrl, label: 'Voice URL' };
-        if (ct.includes('video')) return { type: 'video', url: cleanUrl, caption: extraCap, label: 'Video URL' };
-        if (ct.includes('webp')) return { type: 'sticker', url: cleanUrl, label: 'Sticker URL' };
-        if (ct.includes('image')) return { type: 'image', url: cleanUrl, caption: extraCap, label: 'Image URL' };
+        headCt = String(head.headers['content-type'] || '').toLowerCase();
+        if (headCt.includes('audio/') && !AMBIGUOUS_EXT_RE.test(cleanUrl)) {
+            return { type: 'audio', url: cleanUrl, label: 'Audio URL' };
+        }
+        if (headCt.includes('image/webp')) {
+            return { type: 'sticker', url: cleanUrl, label: 'Sticker URL' };
+        }
+        if (headCt.includes('image/')) {
+            return { type: 'image', url: cleanUrl, caption: extraCap, label: 'Image URL' };
+        }
     } catch (err) {
         derr('URL_HEAD', err);
     }
 
-    return { type: 'audio', url: cleanUrl, label: 'Voice URL' };
+    try {
+        const sample = await downloadPartialSample(cleanUrl);
+        const probed = await probeMediaBuffer(sample.buffer, sample.contentType || headCt, sample.finalUrl || cleanUrl, '');
+        dlog('URL_PROBE', `${cleanUrl} -> ${probed.kind} (ct=${sample.contentType || headCt})`);
+
+        if (probed.kind === 'html') {
+            if (/drive\.(google|usercontent\.google)\.com/i.test(sample.finalUrl || cleanUrl)) {
+                return { type: 'video', url: cleanUrl, caption: extraCap, label: 'Drive Media URL' };
+            }
+            return { type: 'html', url: cleanUrl, label: 'Webpage' };
+        }
+        if (probed.kind === 'audio') {
+            return { type: 'audio', url: cleanUrl, label: 'Audio URL' };
+        }
+        if (probed.kind === 'video') {
+            return { type: 'video', url: cleanUrl, caption: extraCap, label: 'Video URL' };
+        }
+        if (probed.kind === 'sticker') {
+            return { type: 'sticker', url: cleanUrl, label: 'Sticker URL' };
+        }
+        if (probed.kind === 'image') {
+            return { type: 'image', url: cleanUrl, caption: extraCap, label: 'Image URL' };
+        }
+    } catch (err) {
+        derr('URL_PROBE', err);
+    }
+
+    // Fallback hints if remote server blocked partial probe
+    if (headCt.includes('audio/') || AMBIGUOUS_EXT_RE.test(cleanUrl)) {
+        return { type: 'audio', url: cleanUrl, label: 'Audio URL' };
+    }
+    if (headCt.includes('video/')) {
+        return { type: 'video', url: cleanUrl, caption: extraCap, label: 'Video URL' };
+    }
+
+    return { type: 'audio', url: cleanUrl, label: 'Audio URL' };
 }
 
 function extractUrls(text) {
     if (!text) return [];
     const matches = text.match(/https?:\/\/[^\s,]+/gi) || [];
-    return matches.map((u) => u.replace(/[,;]+$/, '').trim()).filter(Boolean);
+    return matches.map((u) => u.replace(/[,;>\]]+$/, '').trim()).filter(Boolean);
+}
+
+async function prepareQuotedAudioUpload(rawBuf) {
+    try {
+        const res = await analyzeAudioAndConvert(rawBuf, false);
+        return { buf: res.buffer, ext: 'ogg', mime: 'audio/ogg' };
+    } catch {
+        try {
+            const mp3 = await convertAudioToMp3(rawBuf);
+            return { buf: mp3.buffer, ext: 'mp3', mime: 'audio/mpeg' };
+        } catch {
+            return { buf: rawBuf, ext: 'mp3', mime: 'audio/mpeg' };
+        }
+    }
 }
 
 async function buildItemsFromInput(quoted, restText) {
     if (quoted?.audioMessage) {
         const stream = await downloadContentFromMessage(quoted.audioMessage, 'audio');
         const rawBuf = await streamToBuffer(stream);
-        const buf = await analyzeAudioAndConvert(rawBuf, false).then((r) => r.buffer).catch(() => rawBuf);
-        const uploaded = await uploadMediaBuffer(buf, `mention_${Date.now()}.ogg`, 'audio/ogg');
-        return [{ type: 'audio', url: uploaded.url, host: uploaded.host, label: 'Voice Note' }];
+        const audioOut = await prepareQuotedAudioUpload(rawBuf);
+        const uploaded = await uploadMediaBuffer(audioOut.buf, `mention_${Date.now()}.${audioOut.ext}`, audioOut.mime);
+        return [{ type: 'audio', url: uploaded.url, host: uploaded.host, label: 'Voice / Audio' }];
     }
 
     if (quoted?.imageMessage) {
@@ -1002,7 +1778,13 @@ async function buildItemsFromInput(quoted, restText) {
     const videoNode = quoted?.videoMessage || quoted?.ptvMessage;
     if (videoNode) {
         const stream = await downloadContentFromMessage(videoNode, 'video');
-        const buf = await streamToBuffer(stream);
+        let buf = await streamToBuffer(stream);
+        try {
+            const conv = await convertVideoToMp4(buf);
+            buf = conv.buffer;
+        } catch (err) {
+            derr('QUOTED_VID_MP4', err);
+        }
         const uploaded = await uploadMediaBuffer(buf, `mention_${Date.now()}.mp4`, 'video/mp4');
         return [{
             type: 'video',
@@ -1022,12 +1804,49 @@ async function buildItemsFromInput(quoted, restText) {
 
     if (quoted?.documentMessage) {
         const mime = String(quoted.documentMessage.mimetype || '').toLowerCase();
-        if (mime.startsWith('audio/')) {
+        const docName = String(quoted.documentMessage.fileName || '');
+        const looksAudio = mime.startsWith('audio/') || AUDIO_EXT_RE.test(docName);
+        const looksVideo = mime.startsWith('video/') || VIDEO_EXT_RE.test(docName);
+        const looksAmbiguous = AMBIGUOUS_EXT_RE.test(docName) || /mpeg/i.test(mime);
+        const looksImage = mime.startsWith('image/') || IMAGE_EXT_RE.test(docName);
+
+        if (looksAudio || looksVideo || looksAmbiguous || looksImage) {
             const stream = await downloadContentFromMessage(quoted.documentMessage, 'document');
             const rawBuf = await streamToBuffer(stream);
-            const buf = await analyzeAudioAndConvert(rawBuf, false).then((r) => r.buffer).catch(() => rawBuf);
-            const uploaded = await uploadMediaBuffer(buf, `mention_${Date.now()}.ogg`, 'audio/ogg');
-            return [{ type: 'audio', url: uploaded.url, host: uploaded.host, label: 'Voice Note' }];
+            const probed = await probeMediaBuffer(rawBuf, mime, docName, looksAudio ? 'audio' : (looksVideo ? 'video' : ''));
+
+            if (probed.kind === 'audio' || (looksAudio && probed.kind !== 'video')) {
+                const audioOut = await prepareQuotedAudioUpload(rawBuf);
+                const uploaded = await uploadMediaBuffer(audioOut.buf, `mention_${Date.now()}.${audioOut.ext}`, audioOut.mime);
+                return [{ type: 'audio', url: uploaded.url, host: uploaded.host, label: 'Audio' }];
+            }
+            if (probed.kind === 'video' || looksVideo) {
+                let vidBuf = rawBuf;
+                try {
+                    const conv = await convertVideoToMp4(rawBuf, probed.info);
+                    vidBuf = conv.buffer;
+                } catch (err) {
+                    derr('DOC_VID_MP4', err);
+                }
+                const uploaded = await uploadMediaBuffer(vidBuf, `mention_${Date.now()}.mp4`, 'video/mp4');
+                return [{
+                    type: 'video',
+                    url: uploaded.url,
+                    host: uploaded.host,
+                    caption: restText || quoted.documentMessage.caption || '',
+                    label: 'Video'
+                }];
+            }
+            if (probed.kind === 'image' || looksImage) {
+                const uploaded = await uploadMediaBuffer(rawBuf, `mention_${Date.now()}.jpg`, 'image/jpeg');
+                return [{
+                    type: 'image',
+                    url: uploaded.url,
+                    host: uploaded.host,
+                    caption: restText || quoted.documentMessage.caption || '',
+                    label: 'Image'
+                }];
+            }
         }
     }
 
@@ -1040,9 +1859,16 @@ async function buildItemsFromInput(quoted, restText) {
         const extraCap = urls.length === 1 ? combinedText.replace(urls[0], '').trim() : '';
         for (const u of urls) {
             const item = await detectItemFromUrl(u, extraCap);
-            if (item) items.push(item);
+            if (!item) continue;
+            if (item.type === 'html') {
+                if (urls.length === 1 && !extraCap) {
+                    throw new Error('This URL opened a webpage (HTML), not a direct media file. Use a direct audio/video/image link.');
+                }
+                continue;
+            }
+            items.push(item);
         }
-        return items;
+        if (items.length > 0) return items;
     }
 
     if (combinedText) {
@@ -1114,6 +1940,9 @@ function formatFullHelp(p) {
         `• \`${p}mention add\`\n` +
         `  ↳ Reply to Voice, Song, Video, Image,\n` +
         `    Sticker, or paste \`url1, url2\`\n` +
+        `  ↳ Supports Catbox, Drive, Dropbox,\n` +
+        `    GitHub, Uguu, Tmpfiles & direct URLs\n` +
+        `  ↳ Auto-converts .mpeg/audio & video→MP4\n` +
         `• \`${p}mentionset\`\n` +
         `  ↳ Same as add, but replaces old items\n` +
         `• \`${p}mention list\` — Show saved list\n` +
@@ -1259,7 +2088,7 @@ async function handleSettings(sock, msg, settingKey, rawVal, quoted, { reply, pr
             return reply(`⚠️ *Provide a contact name!*\n_Ex: \`${p}mentionset name NORA X MD\`_`);
         }
         mentionCfg.card.name = val;
-        mentionCfg.card.text = ''; // Switch back to "Contact: <name>"
+        mentionCfg.card.text = '';
         mentionCfg.card.enabled = true;
         saveMentionCfg();
         return reply(`✅ *ᴄᴀʀᴅ ɴᴀᴍᴇ ᴜᴘᴅᴀᴛᴇᴅ:* 👤 Contact: *${val}*`);
@@ -1324,10 +2153,10 @@ async function handleSettings(sock, msg, settingKey, rawVal, quoted, { reply, pr
             return reply('✅ *ᴄᴀʀᴅ ᴛʜᴜᴍʙɴᴀɪʟ:* AUTO (menuImage)');
         }
         if (/^https?:\/\/\S+/i.test(val)) {
-            mentionCfg.card.thumb = val.split(/\s+/)[0];
+            mentionCfg.card.thumb = normalizeMediaUrl(val.split(/\s+/)[0]);
             clearThumbCache();
             saveMentionCfg();
-            return reply(`✅ *ᴄᴀʀᴅ ᴛʜᴜᴍʙɴᴀɪʟ ᴜᴘᴅᴀᴛᴇᴅ!*\n*🔗 ᴜʀʟ:* ${mentionCfg.card.thumb}`);
+            return reply(`✅ *ᴄᴀʀᴅ ᴛʜᴜᴍʙɴᴀɪʟ ᴜᴘᴅᴀᴛᴇᴅ ꜱᴜᴄᴄᴇꜱꜱꜰᴜʟʟʏ!*\n*🔗 ᴜʀʟ:* ${mentionCfg.card.thumb}`);
         }
 
         let imgNode = null;
@@ -1359,7 +2188,7 @@ async function handleSettings(sock, msg, settingKey, rawVal, quoted, { reply, pr
             cachedThumbUrl = cachedThumbBuf ? uploaded.url : '';
             saveMentionCfg();
             await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-            return reply(`✅ *ᴄᴀʀᴅ ᴛʜᴜᴍʙɴᴀɪʟ ꜱᴀᴠᴇᴅ (${uploaded.host})!*\n*🔗 ᴜʀʟ:* ${uploaded.url}`);
+            return reply(`✅ *ᴄᴀʀᴅ ᴛʜᴜᴍʙɴᴀɪʟ ᴜᴘᴅᴀᴛᴇᴅ ꜱᴜᴄᴄᴇꜱꜱꜰᴜʟʟʏ!*\n*🔗 ᴜʀʟ:* ${uploaded.url}`);
         } catch (err) {
             derr('THUMB_UPLOAD', err);
             await sock.sendMessage(from, { react: { text: '❌', key: msg.key } });
@@ -1491,10 +2320,9 @@ async function handleMentionCommand(sock, msg, args, ctx, isMentionSetAlias = fa
 
             if (newItems.length === 1) {
                 const it = newItems[0];
-                const hostTag = it.host ? ` (${it.host})` : '';
                 const urlLine = it.url ? `\n*🔗 ᴜʀʟ:* ${it.url}` : '';
                 return reply(
-                    `✅ *ᴀᴅᴅᴇᴅ ${it.label.toUpperCase()}${hostTag}!*${urlLine}\n` +
+                    `✅ *ᴍᴇɴᴛɪᴏɴ ᴜᴘᴅᴀᴛᴇᴅ ꜱᴜᴄᴄᴇꜱꜱꜰᴜʟʟʏ!*${urlLine}\n` +
                     `*📦 ᴛᴏᴛᴀʟ ꜱᴀᴠᴇᴅ:* ${mentionCfg.items.length}`
                 );
             }
@@ -1504,7 +2332,7 @@ async function handleMentionCommand(sock, msg, args, ctx, isMentionSetAlias = fa
                 .join('\n');
 
             return reply(
-                `✅ *ᴀᴅᴅᴇᴅ ${newItems.length} ɪᴛᴇᴍꜱ!* (Total saved: *${mentionCfg.items.length}*)\n\n${summary}`
+                `✅ *ᴍᴇɴᴛɪᴏɴ ᴜᴘᴅᴀᴛᴇᴅ ꜱᴜᴄᴄᴇꜱꜱꜰᴜʟʟʏ!* (${newItems.length} added • Total: *${mentionCfg.items.length}*)\n\n${summary}`
             );
         } catch (err) {
             derr('ADD', err);
@@ -1537,16 +2365,15 @@ async function handleMentionCommand(sock, msg, args, ctx, isMentionSetAlias = fa
 
             if (newItems.length === 1) {
                 const it = newItems[0];
-                const hostTag = it.host ? ` (${it.host})` : '';
                 const urlLine = it.url ? `\n*🔗 ᴜʀʟ:* ${it.url}` : '';
-                return reply(`✅ *ᴍᴇɴᴛɪᴏɴ ${it.label.toUpperCase()} ꜱᴇᴛ${hostTag} & ᴇɴᴀʙʟᴇᴅ!*${urlLine}`);
+                return reply(`✅ *ᴍᴇɴᴛɪᴏɴ ᴜᴘᴅᴀᴛᴇᴅ ꜱᴜᴄᴄᴇꜱꜱꜰᴜʟʟʏ!*${urlLine}`);
             }
 
             const summary = newItems
                 .map((it, idx) => `*${idx + 1}.* [${it.type.toUpperCase()}] ${it.url || it.text}`)
                 .join('\n');
 
-            return reply(`✅ *ᴍᴇɴᴛɪᴏɴ ${newItems.length} ɪᴛᴇᴍꜱ ꜱᴇᴛ & ᴇɴᴀʙʟᴇᴅ!*\n\n${summary}`);
+            return reply(`✅ *ᴍᴇɴᴛɪᴏɴ ᴜᴘᴅᴀᴛᴇᴅ ꜱᴜᴄᴄᴇꜱꜱꜰᴜʟʟʏ!* (${newItems.length} items)\n\n${summary}`);
         } catch (err) {
             derr('SET', err);
             await sock.sendMessage(from, { react: { text: '❌', key: msg.key } });

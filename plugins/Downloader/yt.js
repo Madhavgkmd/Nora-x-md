@@ -1,9 +1,33 @@
+const axios = require('axios');
+const https = require('https');
+const crypto = require('crypto');
+const fs = require('fs');
+const fsp = fs.promises;
+const os = require('os');
+const path = require('path');
+
+let baileys = {};
+try {
+    baileys = require('@whiskeysockets/baileys');
+} catch {
+    try {
+        baileys = require('baileys');
+    } catch {}
+}
+const { decryptPollVote, jidNormalizedUser } = baileys;
+
 const API_BASE = (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '');
 const DEFAULT_FOOTER = '_ᴘᴏᴡᴇʀᴇᴅ ʙʏ ɴᴏʀᴀ x ᴍᴅ_';
-const CALM_ERROR = '⚠️ Something went wrong. Please try again in a moment.';
-const MAX_RETRIES = 3;
+const CALM_ERROR = 'Something went wrong. Please try again in a moment.';
+const MAX_RETRIES = 3;                           // 3 retries for JSON + 3 full retries for media download
+const MAX_VIDEO_BYTES = 1024 * 1024 * 1024;      // 1 GB max cap
+const DOC_THRESHOLD_BYTES = 60 * 1024 * 1024;    // <= 60 MB video, > 60 MB document
+const MAX_AUDIO_BYTES = 100 * 1024 * 1024;       // 100 MB cap for audio
+const POLL_TTL_MS = 10 * 60 * 1000;              // Poll valid for 10 mins
+const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
 
-const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+const ipv4Agent = new https.Agent({ family: 4, keepAlive: false });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const YOUTUBE_HOSTS = new Set([
     'youtube.com',
@@ -14,6 +38,34 @@ const YOUTUBE_HOSTS = new Set([
     'www.youtu.be'
 ]);
 
+const IP_LOCKED_HOSTS = /(?:^|\.)(?:yt-dl\.click|cnv\.cx|googlevideo\.com)$/i;
+
+// Poll state + dedupe
+const pendingPolls = new Map();
+const handledVoteIds = new Set();
+const activeDownloads = new Set();
+
+function savePendingPoll(pollId, payload) {
+    const timer = setTimeout(() => pendingPolls.delete(pollId), POLL_TTL_MS);
+    if (typeof timer.unref === 'function') timer.unref();
+    pendingPolls.set(pollId, {
+        ...payload,
+        consumed: false,
+        usedOptions: new Set(),
+        timer
+    });
+    if (pendingPolls.size > 100) {
+        const oldest = pendingPolls.keys().next().value;
+        const old = pendingPolls.get(oldest);
+        if (old?.timer) clearTimeout(old.timer);
+        pendingPolls.delete(oldest);
+    }
+}
+
+function sha256Hex(text) {
+    return crypto.createHash('sha256').update(String(text)).digest('hex');
+}
+
 const toSmallCaps = (text) => {
     const map = {
         'a': 'ᴀ', 'b': 'ʙ', 'c': 'ᴄ', 'd': 'ᴅ', 'e': 'ᴇ', 'f': 'ꜰ', 'g': 'ɢ', 'h': 'ʜ',
@@ -21,18 +73,25 @@ const toSmallCaps = (text) => {
         'q': 'ǫ', 'r': 'ʀ', 's': 'ꜱ', 't': 'ᴛ', 'u': 'ᴜ', 'v': 'ᴠ', 'w': 'ᴡ', 'x': 'x',
         'y': 'ʏ', 'z': 'ᴢ'
     };
-    return String(text || '').toLowerCase().split('').map(c => map[c] || c).join('');
+    return String(text || '').toLowerCase().split('').map((c) => map[c] || c).join('');
 };
 
-function cleanName(name) {
-    return String(name || 'YouTube_Media')
+function cleanTitle(name) {
+    return String(name || 'YouTube Video')
+        .replace(/\s*[\(\[]\s*(?:\d{3,4}p|4k|2k|8k)(?:[^)\]]*)?[\)\]]/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim() || 'YouTube Video';
+}
+
+function cleanFileName(name) {
+    return cleanTitle(name)
         .replace(/[\\/:*?"<>|\r\n]+/g, '')
         .replace(/\s+/g, ' ')
         .trim()
         .slice(0, 100) || 'YouTube_Media';
 }
 
-function extractYoutubeUrl(text = '') {
+function extractYoutubeId(text = '') {
     const match = String(text).match(/\bhttps?:\/\/\S+/i)?.[0];
     if (!match) return null;
     try {
@@ -44,10 +103,199 @@ function extractYoutubeUrl(text = '') {
         if (host.endsWith('youtu.be')) id = first;
         else if (first === 'watch') id = u.searchParams.get('v');
         else if (['shorts', 'live', 'embed', 'v'].includes(first)) id = second;
-        return /^[\w-]{11}$/.test(id || '') ? `https://www.youtube.com/watch?v=${id}` : null;
+        return /^[\w-]{11}$/.test(id || '') ? id : null;
     } catch {
         return null;
     }
+}
+
+function extractYoutubeUrl(text = '') {
+    const id = extractYoutubeId(text);
+    return id ? `https://www.youtube.com/watch?v=${id}` : null;
+}
+
+function wrapProxyIfNeeded(rawUrl, type = 'video') {
+    if (!rawUrl) return null;
+    try {
+        const host = new URL(rawUrl).hostname;
+        if (IP_LOCKED_HOSTS.test(host)) {
+            return `${API_BASE}/api/ytstream?url=${encodeURIComponent(rawUrl)}&type=${type}`;
+        }
+    } catch {}
+    return rawUrl;
+}
+
+function extractMediaInfo(data, fallbackTitle = 'YouTube Media', type = 'video') {
+    const res = data?.result;
+    let rawUrl = null;
+
+    if (typeof res === 'string' && /^https?:\/\//i.test(res.trim())) {
+        rawUrl = res.trim();
+    } else if (Array.isArray(res)) {
+        const first = res.find((item) =>
+            (typeof item === 'string' && /^https?:\/\//i.test(item.trim())) ||
+            (item && typeof item === 'object' && (item.url || item.download || item.audio_url || item.stream_url))
+        );
+        if (typeof first === 'string') {
+            rawUrl = first.trim();
+        } else if (first && typeof first === 'object') {
+            rawUrl = first.url || first.download || first.audio_url || first.stream_url || null;
+        }
+    } else if (res && typeof res === 'object') {
+        rawUrl = res.download || res.audio_url || res.stream_url || res.url || null;
+    }
+
+    if (!rawUrl && typeof data?.url === 'string' && /^https?:\/\//i.test(data.url.trim())) {
+        rawUrl = data.url.trim();
+    }
+
+    const rawTitle = data?.title || (res && !Array.isArray(res) ? res.title : null) || fallbackTitle;
+    return {
+        url: wrapProxyIfNeeded(rawUrl, type),
+        title: cleanTitle(rawTitle)
+    };
+}
+
+async function fetchJsonWithRetry(url, timeoutMs = 60000, retries = MAX_RETRIES) {
+    for (let i = 1; i <= retries; i++) {
+        try {
+            const { data } = await axios.get(url, {
+                timeout: timeoutMs,
+                httpsAgent: ipv4Agent,
+                headers: { 'User-Agent': CHROME_UA }
+            });
+            if (data && data.status) return data;
+            throw new Error(data?.error || 'empty');
+        } catch (err) {
+            if (i === retries) throw err;
+            await sleep(1000);
+        }
+    }
+}
+
+async function searchYts(query) {
+    const data = await fetchJsonWithRetry(`${API_BASE}/api/yts?q=${encodeURIComponent(query)}`, 40000, MAX_RETRIES);
+    if (!Array.isArray(data.result) || !data.result.length) {
+        throw new Error('empty');
+    }
+    return data.result;
+}
+
+// Fast YouTube title lookup via oEmbed (zero Render RAM)
+async function fetchQuickTitle(ytUrl) {
+    try {
+        const { data } = await axios.get(
+            `https://www.youtube.com/oembed?url=${encodeURIComponent(ytUrl)}&format=json`,
+            { timeout: 6000, httpsAgent: ipv4Agent }
+        );
+        if (data?.title) return cleanTitle(data.title);
+    } catch {}
+    return null;
+}
+
+// Stream to /tmp with IPv4 + browser headers so Baileys never fails on remote hosts
+async function downloadStreamToTemp(url, ext = 'mp4', maxBytes = MAX_VIDEO_BYTES) {
+    const tempPath = path.join(os.tmpdir(), `nora_yt_${Date.now()}_${Math.floor(Math.random() * 10000)}.${ext}`);
+    const res = await axios.get(url, {
+        responseType: 'stream',
+        timeout: 45000,
+        maxRedirects: 5,
+        httpsAgent: ipv4Agent,
+        headers: {
+            'User-Agent': CHROME_UA,
+            'Accept': '*/*'
+        }
+    });
+
+    const contentType = String(res.headers['content-type'] || '').toLowerCase();
+    if (contentType.includes('application/json') || contentType.includes('text/html')) {
+        res.data.destroy();
+        throw new Error(`Unexpected content-type: ${contentType}`);
+    }
+
+    const writer = fs.createWriteStream(tempPath);
+    let total = 0;
+
+    return await new Promise((resolve, reject) => {
+        let settled = false;
+        let idleTimer = null;
+
+        const resetIdle = () => {
+            if (idleTimer) clearTimeout(idleTimer);
+            idleTimer = setTimeout(() => fail(new Error('stream_stall_timeout')), 45000);
+        };
+
+        const clearIdle = () => {
+            if (idleTimer) clearTimeout(idleTimer);
+            idleTimer = null;
+        };
+
+        const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            clearIdle();
+            if (!res.data.destroyed) res.data.destroy();
+            writer.destroy();
+            fsp.unlink(tempPath).catch(() => {});
+            reject(err);
+        };
+
+        resetIdle();
+
+        res.data.on('data', (chunk) => {
+            resetIdle();
+            total += chunk.length;
+            if (total > maxBytes) {
+                fail(new Error(`file_too_large:${(total / (1024 * 1024)).toFixed(1)}`));
+            }
+        });
+
+        res.data.on('error', fail);
+        writer.on('error', fail);
+
+        writer.on('finish', () => {
+            if (settled) return;
+            settled = true;
+            clearIdle();
+            if (total < 4096) {
+                fsp.unlink(tempPath).catch(() => {});
+                return reject(new Error(`downloaded_file_too_small:${total}`));
+            }
+            resolve({ tempPath, size: total });
+        });
+
+        res.data.pipe(writer);
+    });
+}
+
+// Full 3-attempt cycle: fetches a fresh API link + downloads & validates /tmp file on every retry
+async function fetchAndDownloadWithRetry({ apiUrl, fallbackTitle, type, ext, maxBytes, onTitle }) {
+    let lastErr = null;
+    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+        try {
+            const data = await fetchJsonWithRetry(apiUrl, type === 'audio' ? 45000 : 60000, 2);
+            const { url: mediaUrl, title } = extractMediaInfo(data, fallbackTitle, type);
+            if (!mediaUrl) throw new Error(`empty_${type}_url`);
+
+            if (attempt === 1 && typeof onTitle === 'function') {
+                await onTitle(title);
+            }
+
+            const downloaded = await downloadStreamToTemp(mediaUrl, ext, maxBytes);
+            return { ...downloaded, title };
+        } catch (err) {
+            lastErr = err;
+            const msgStr = String(err?.message || '');
+            if (msgStr.startsWith('file_too_large:') || err?.code === 'ENOSPC' || /ENOSPC/i.test(msgStr)) {
+                throw err;
+            }
+            if (attempt < MAX_RETRIES) {
+                console.warn(`[${type.toUpperCase()}] Attempt ${attempt}/${MAX_RETRIES} failed (${msgStr}), retrying...`);
+                await sleep(1500);
+            }
+        }
+    }
+    throw lastErr || new Error(`${type}_download_failed`);
 }
 
 function unwrapMessage(message) {
@@ -73,41 +321,380 @@ function getQuotedText(msg) {
     );
 }
 
-async function sendCalmError(sock, from, msg, statusMsg = null) {
+async function sendCalmError(sock, from, msg, statusMsg = null, err = null, tag = 'YT') {
+    if (err) console.error(`[${tag}]:`, err?.message || err);
     try {
-        await sock.sendMessage(from, { react: { text: '❌', key: msg.key } });
+        if (msg?.key) await sock.sendMessage(from, { react: { text: '❌', key: msg.key } }).catch(() => {});
+        let text = `*${CALM_ERROR}*`;
+        if (String(err?.message || '').startsWith('file_too_large:')) {
+            const mb = String(err.message).split(':')[1];
+            text = `*File exceeds 1 GB limit (${mb} MB).*`;
+        } else if (err?.code === 'ENOSPC' || /ENOSPC/i.test(String(err?.message || ''))) {
+            text = `*Server disk space is full for this file size.*`;
+        }
         if (statusMsg?.key) {
-            await sock.sendMessage(from, { text: CALM_ERROR, edit: statusMsg.key });
+            await sock.sendMessage(from, { text, edit: statusMsg.key });
         } else {
-            await sock.sendMessage(from, { text: CALM_ERROR }, { quoted: msg });
+            await sock.sendMessage(from, { text }, msg ? { quoted: msg } : {});
         }
     } catch {}
 }
 
-async function fetchJsonWithRetry(url, timeoutMs = 45000, retries = MAX_RETRIES) {
-    for (let i = 1; i <= retries; i++) {
+// Best-quality Video Downloader (3 full retries, <= 60 MB video, > 60 MB document, with footer)
+async function downloadAndSendBestVideo(sock, from, targetUrl, fallbackTitle, footerText, quotedMsg = null) {
+    const footer = (footerText || DEFAULT_FOOTER).trim();
+    const statusMsg = await sock.sendMessage(
+        from,
+        { text: `*ɴᴏʀᴀ ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ : ${toSmallCaps(cleanTitle(fallbackTitle || 'YouTube Video'))}*` },
+        quotedMsg ? { quoted: quotedMsg } : {}
+    );
+
+    let tempPath = null;
+    try {
+        const result = await fetchAndDownloadWithRetry({
+            apiUrl: `${API_BASE}/api/ytv?url=${encodeURIComponent(targetUrl)}&quality=2160`,
+            fallbackTitle: fallbackTitle || 'YouTube Video',
+            type: 'video',
+            ext: 'mp4',
+            maxBytes: MAX_VIDEO_BYTES,
+            onTitle: async (title) => {
+                if (!fallbackTitle || fallbackTitle === 'YouTube Video') {
+                    await sock.sendMessage(from, {
+                        text: `*ɴᴏʀᴀ ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ : ${toSmallCaps(title)}*`,
+                        edit: statusMsg.key
+                    }).catch(() => {});
+                }
+            }
+        });
+
+        tempPath = result.tempPath;
+        const caption = `*${result.title}*\n\n${footer}`;
+        const sendOpts = quotedMsg ? { quoted: quotedMsg } : {};
+
+        if (result.size > DOC_THRESHOLD_BYTES) {
+            await sock.sendMessage(
+                from,
+                {
+                    document: { url: tempPath },
+                    mimetype: 'video/mp4',
+                    fileName: `${cleanFileName(result.title)}.mp4`,
+                    caption
+                },
+                sendOpts
+            );
+        } else {
+            await sock.sendMessage(
+                from,
+                {
+                    video: { url: tempPath },
+                    mimetype: 'video/mp4',
+                    caption
+                },
+                sendOpts
+            );
+        }
+
+        await sock.sendMessage(from, {
+            text: `*ɴᴏʀᴀ ᴅᴏᴡɴʟᴏᴀᴅᴇᴅ : ${toSmallCaps(result.title)}*`,
+            edit: statusMsg.key
+        }).catch(() => {});
+    } catch (err) {
+        await sendCalmError(sock, from, quotedMsg, statusMsg, err, 'YT');
+    } finally {
+        if (tempPath) fsp.unlink(tempPath).catch(() => {});
+    }
+}
+
+// Audio Downloader (3 full retries, always downloads to /tmp with IPv4 + headers)
+async function downloadAndSendAudio(sock, from, targetUrl, fallbackTitle, quotedMsg = null, existingStatusMsg = null) {
+    const statusMsg = existingStatusMsg || await sock.sendMessage(
+        from,
+        { text: `*ɴᴏʀᴀ ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ : ${toSmallCaps(cleanTitle(fallbackTitle || 'YouTube Audio'))}*` },
+        quotedMsg ? { quoted: quotedMsg } : {}
+    );
+
+    let tempPath = null;
+    try {
+        const result = await fetchAndDownloadWithRetry({
+            apiUrl: `${API_BASE}/api/yta?url=${encodeURIComponent(targetUrl)}`,
+            fallbackTitle: fallbackTitle || 'YouTube Audio',
+            type: 'audio',
+            ext: 'mp3',
+            maxBytes: MAX_AUDIO_BYTES,
+            onTitle: async (title) => {
+                if (!fallbackTitle || fallbackTitle === 'YouTube Audio') {
+                    await sock.sendMessage(from, {
+                        text: `*ɴᴏʀᴀ ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ : ${toSmallCaps(title)}*`,
+                        edit: statusMsg.key
+                    }).catch(() => {});
+                }
+            }
+        });
+
+        tempPath = result.tempPath;
+
+        await sock.sendMessage(
+            from,
+            {
+                audio: { url: tempPath },
+                mimetype: 'audio/mpeg',
+                ptt: false,
+                fileName: `${cleanFileName(result.title)}.mp3`
+            },
+            quotedMsg ? { quoted: quotedMsg } : {}
+        );
+
+        await sock.sendMessage(from, {
+            text: `*ɴᴏʀᴀ ᴅᴏᴡɴʟᴏᴀᴅᴇᴅ : ${toSmallCaps(result.title)}*`,
+            edit: statusMsg.key
+        }).catch(() => {});
+    } catch (err) {
+        await sendCalmError(sock, from, quotedMsg, statusMsg, err, 'YTA');
+    } finally {
+        if (tempPath) fsp.unlink(tempPath).catch(() => {});
+    }
+}
+
+// Send Song / Video Poll (shared by .yt and .yts) — each option usable ONCE
+async function sendFormatPoll(sock, from, video, footerText, quotedMsg = null) {
+    const fmtOptions = ['🎬 Video', '🎵 Audio (MP3)'];
+    const pollTitle = cleanTitle(video.title || 'Select Format').slice(0, 85);
+
+    const sent = await sock.sendMessage(
+        from,
+        {
+            poll: {
+                name: pollTitle,
+                values: fmtOptions,
+                selectableCount: 1
+            }
+        },
+        quotedMsg ? { quoted: quotedMsg } : {}
+    );
+
+    const pollId = sent?.key?.id;
+    const encKey = sent?.message?.messageContextInfo?.messageSecret;
+    if (pollId) {
+        savePendingPoll(pollId, {
+            pollId,
+            kind: 'format',
+            from,
+            video,
+            footerText,
+            encKey,
+            optionHashes: fmtOptions.map(sha256Hex)
+        });
+    }
+}
+
+function buildSearchPollOption(video, index) {
+    const channel = String(video.channel || video.author || 'YouTube').trim().slice(0, 28);
+    const dur = String(video.duration || video.timestamp || 'N/A').trim();
+    const ago = String(video.ago || video.uploaded || '').trim();
+    const meta = ago ? `⏱️ ${dur} | 📅 ${ago}` : `⏱️ ${dur}`;
+    const prefix = `${index + 1}. `;
+    const suffix = `\n👤 ${channel}\n${meta}`;
+    const maxTitleLen = Math.max(18, 96 - prefix.length - suffix.length);
+    const rawTitle = String(video.title || 'YouTube Video').replace(/\s+/g, ' ').trim();
+    const shortTitle = rawTitle.length > maxTitleLen
+        ? `${rawTitle.slice(0, maxTitleLen - 1)}…`
+        : rawTitle;
+    return `${prefix}${shortTitle}${suffix}`;
+}
+
+function normalizeJidSafe(j) {
+    if (!j) return null;
+    try {
+        return typeof jidNormalizedUser === 'function' ? jidNormalizedUser(j) : j.replace(/:\d+@/, '@');
+    } catch {
+        return j;
+    }
+}
+
+function tryDecryptPollVote(vote, pollMsgId, encKey, creatorCandidates, voterCandidates) {
+    if (typeof decryptPollVote !== 'function' || !encKey) return null;
+    for (const pollCreatorJid of creatorCandidates) {
+        for (const voterJid of voterCandidates) {
+            try {
+                const res = decryptPollVote(vote, {
+                    pollCreatorJid,
+                    pollMsgId,
+                    pollEncKey: encKey,
+                    voterJid
+                });
+                if (res?.selectedOptions?.length) return res.selectedOptions;
+            } catch {}
+        }
+    }
+    return null;
+}
+
+async function handlePollSelection(sock, pollData, selectedIdx, quotedMsg = null) {
+    // 1. .yts Search Poll: allow ONLY 1 vote total, then lock permanently
+    if (pollData.kind === 'search') {
+        if (pollData.consumed) return;
+        const video = pollData.results[selectedIdx];
+        if (!video?.url) return;
+
+        pollData.consumed = true;
+        if (pollData.timer) clearTimeout(pollData.timer);
+        pendingPolls.delete(pollData.pollId);
+
+        await sendFormatPoll(sock, pollData.from, video, pollData.footerText, quotedMsg);
+        return;
+    }
+
+    // 2. .song Search Poll: multiple different songs allowed, each song usable ONCE (repeat -> no output)
+    if (pollData.kind === 'song_search') {
+        if (pollData.usedOptions.has(selectedIdx)) return;
+        const video = pollData.results[selectedIdx];
+        if (!video?.url) return;
+
+        const lockKey = `${pollData.from}:${pollData.pollId}:${selectedIdx}`;
+        if (activeDownloads.has(lockKey)) return;
+
+        pollData.usedOptions.add(selectedIdx);
+        if (pollData.usedOptions.size >= pollData.results.length) {
+            if (pollData.timer) clearTimeout(pollData.timer);
+            pendingPolls.delete(pollData.pollId);
+        }
+
+        activeDownloads.add(lockKey);
         try {
-            const res = await fetch(url, {
-                headers: { 'User-Agent': 'Mozilla/5.0' },
-                signal: AbortSignal.timeout(timeoutMs)
-            });
-            if (!res.ok) throw new Error('http_error');
-            const data = await res.json();
-            if (data && data.status) return data;
-            throw new Error('empty');
-        } catch (err) {
-            if (i === retries) throw err;
-            await sleep(1200);
+            await downloadAndSendAudio(sock, pollData.from, video.url, video.title, quotedMsg);
+        } finally {
+            activeDownloads.delete(lockKey);
+        }
+        return;
+    }
+
+    // 3. Format Poll (Video / Audio): allow Video ONCE and Audio ONCE, repeat votes -> no output
+    if (pollData.kind === 'format') {
+        if (pollData.usedOptions.has(selectedIdx)) return;
+
+        const lockKey = `${pollData.from}:${pollData.pollId}:${selectedIdx}`;
+        if (activeDownloads.has(lockKey)) return;
+
+        pollData.usedOptions.add(selectedIdx);
+        if (pollData.usedOptions.size >= 2) {
+            if (pollData.timer) clearTimeout(pollData.timer);
+            pendingPolls.delete(pollData.pollId);
+        }
+
+        activeDownloads.add(lockKey);
+        try {
+            const { video, footerText } = pollData;
+            if (selectedIdx === 0) {
+                await downloadAndSendBestVideo(sock, pollData.from, video.url, video.title, footerText, quotedMsg);
+            } else if (selectedIdx === 1) {
+                await downloadAndSendAudio(sock, pollData.from, video.url, video.title, quotedMsg);
+            }
+        } finally {
+            activeDownloads.delete(lockKey);
         }
     }
 }
 
-async function searchYts(query) {
-    const data = await fetchJsonWithRetry(`${API_BASE}/api/yts?q=${encodeURIComponent(query)}`);
-    if (!Array.isArray(data.result) || !data.result.length) {
-        throw new Error('empty');
+async function processPollUpdateMessage(sock, msg) {
+    if (!pendingPolls.size) return false;
+    const root = unwrapMessage(msg?.message);
+    const pollUpdate = root?.pollUpdateMessage;
+    if (!pollUpdate?.vote || !pollUpdate?.pollCreationMessageKey?.id) return false;
+
+    const msgId = msg?.key?.id;
+    if (msgId && handledVoteIds.has(msgId)) return true;
+
+    const pollMsgId = pollUpdate.pollCreationMessageKey.id;
+    const pollData = pendingPolls.get(pollMsgId);
+    if (!pollData) return false;
+
+    const from = msg.key.remoteJid;
+    if (pollData.from !== from) return false;
+
+    const creatorCandidates = [
+        normalizeJidSafe(sock?.user?.id),
+        normalizeJidSafe(sock?.user?.lid),
+        normalizeJidSafe(pollUpdate.pollCreationMessageKey.participant)
+    ].filter(Boolean);
+
+    const voterCandidates = [
+        normalizeJidSafe(msg.key.fromMe ? sock?.user?.id : msg.key.participant),
+        normalizeJidSafe(msg.key.fromMe ? sock?.user?.lid : msg.key.participantPn),
+        normalizeJidSafe(msg.key.remoteJid)
+    ].filter(Boolean);
+
+    const selectedHashes = tryDecryptPollVote(
+        pollUpdate.vote,
+        pollMsgId,
+        pollData.encKey,
+        [...new Set(creatorCandidates)],
+        [...new Set(voterCandidates)]
+    );
+
+    if (!selectedHashes?.length) return false;
+
+    if (msgId) {
+        handledVoteIds.add(msgId);
+        if (handledVoteIds.size > 200) handledVoteIds.clear();
     }
-    return data.result;
+
+    // Check ALL selected options (supports multi-select in .song while ignoring already-used options)
+    const newIndices = [];
+    for (const h of selectedHashes) {
+        const pickedHex = Buffer.from(h).toString('hex');
+        const idx = pollData.optionHashes.indexOf(pickedHex);
+        if (idx !== -1 && !pollData.usedOptions.has(idx)) {
+            newIndices.push(idx);
+        }
+    }
+
+    if (!newIndices.length) return true;
+
+    for (const idx of newIndices) {
+        await handlePollSelection(sock, pollData, idx, null);
+    }
+    return true;
+}
+
+// Attach once per socket so poll votes work even if pluginManager skips pollUpdateMessage
+function ensurePollListener(sock) {
+    if (!sock?.ev || sock.__noraYtPollHooked) return;
+    sock.__noraYtPollHooked = true;
+    sock.ev.on('messages.upsert', async ({ messages }) => {
+        if (!pendingPolls.size || !Array.isArray(messages)) return;
+        for (const m of messages) {
+            try {
+                await processPollUpdateMessage(sock, m);
+            } catch {}
+        }
+    });
+}
+
+async function handlePollOrReply(sock, msg) {
+    if (!pendingPolls.size) return false;
+    ensurePollListener(sock);
+
+    const handledVote = await processPollUpdateMessage(sock, msg);
+    if (handledVote) return true;
+
+    // Fallback: replying with a number (1..N) to an active poll
+    const root = unwrapMessage(msg?.message);
+    const ext = root?.extendedTextMessage;
+    const stanzaId = ext?.contextInfo?.stanzaId;
+    if (!stanzaId || !pendingPolls.has(stanzaId)) return false;
+
+    const pollData = pendingPolls.get(stanzaId);
+    if (pollData.from !== msg.key.remoteJid) return false;
+
+    const body = (ext?.text || '').trim();
+    if (!/^\d+$/.test(body)) return false;
+
+    const idx = parseInt(body, 10) - 1;
+    const maxLen = pollData.kind === 'format' ? 2 : pollData.results.length;
+    if (idx < 0 || idx >= maxLen) return false;
+
+    await handlePollSelection(sock, pollData, idx, msg);
+    return true;
 }
 
 module.exports = [
@@ -115,60 +702,56 @@ module.exports = [
         command: 'yt',
         aliases: ['ytv', 'ytmp4', 'video'],
         category: 'downloader',
+
+        async before(sock, msg) {
+            return handlePollOrReply(sock, msg);
+        },
+
         async execute(sock, msg, args, { reply, prefix, footerText }) {
             const from = msg.key.remoteJid;
             const raw = args.join(' ').trim() || getQuotedText(msg);
 
             if (!raw) {
-                return reply(`⚠️ *Provide a YouTube link or search query!*\n_Ex: ${prefix || '.'}yt (Yt Link)`);
+                return reply(
+                    `*Provide a YouTube link or search query*\n` +
+                    `_Ex: ${prefix || '.'}yt https://youtu.be/..._\n` +
+                    `_Ex: ${prefix || '.'}yt imitadora funk_`
+                );
             }
 
+            ensurePollListener(sock);
             await sock.sendMessage(from, { react: { text: '⏳', key: msg.key } });
 
             try {
                 let targetUrl = extractYoutubeUrl(raw);
-                let searchTitle = null;
+                let videoTitle = null;
 
                 if (!targetUrl) {
                     const results = await searchYts(raw);
                     targetUrl = results[0]?.url;
-                    searchTitle = results[0]?.title;
-                    if (!targetUrl) throw new Error('empty');
+                    videoTitle = results[0]?.title;
+                    if (!targetUrl) throw new Error('empty_search');
+                } else {
+                    videoTitle = await fetchQuickTitle(targetUrl);
                 }
 
-                const data = await fetchJsonWithRetry(
-                    `${API_BASE}/api/ytv?url=${encodeURIComponent(targetUrl)}&quality=720`
-                );
-                const info = data?.result;
-                const videoUrl = info?.download || info?.stream_url;
-
-                if (!videoUrl) throw new Error('empty');
-
-                await sock.sendMessage(from, { react: { text: '⬇️', key: msg.key } });
-
-                const title = info.title || searchTitle || 'YouTube Video';
-                const footer = (footerText || `\n\n${DEFAULT_FOOTER}`).trim();
-                const caption = `*${title}*\n\n${footer}`;
-
-                await sock.sendMessage(
+                await sendFormatPoll(
+                    sock,
                     from,
-                    {
-                        video: { url: videoUrl },
-                        mimetype: 'video/mp4',
-                        caption
-                    },
-                    { quoted: msg }
+                    { url: targetUrl, title: videoTitle || 'YouTube Media' },
+                    footerText,
+                    msg
                 );
 
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-            } catch {
-                await sendCalmError(sock, from, msg);
+            } catch (err) {
+                await sendCalmError(sock, from, msg, null, err, 'YT');
             }
         }
     },
     {
         command: 'play',
-        aliases: ['yta', 'ytmp3', 'song', 'audio'],
+        aliases: ['yta', 'ytmp3', 'audio'],
         category: 'downloader',
         async execute(sock, msg, args, { reply, prefix }) {
             const from = msg.key.remoteJid;
@@ -176,13 +759,18 @@ module.exports = [
 
             if (!query) {
                 return reply(
-                    `⚠️ *Provide a Song Name or YouTube Link!*\n` +
+                    `*Provide a Song Name or YouTube Link*\n` +
                     `_Ex: ${prefix || '.'}play kiliye kiliye_\n` +
-                    `_Ex: ${prefix || '.'}play https://youtu.be/..._`
+                    `_Ex: ${prefix || '.'}yta https://youtu.be/..._`
                 );
             }
 
-            await sock.sendMessage(from, { react: { text: '🎵', key: msg.key } });
+            const directUrl = extractYoutubeUrl(query);
+            if (directUrl) {
+                const quickTitle = await fetchQuickTitle(directUrl);
+                return downloadAndSendAudio(sock, from, directUrl, quickTitle, msg);
+            }
+
             const statusMsg = await sock.sendMessage(
                 from,
                 { text: `*ɴᴏʀᴀ ꜱᴇᴀʀᴄʜɪɴɢ : ${toSmallCaps(query)}*` },
@@ -190,61 +778,83 @@ module.exports = [
             );
 
             try {
-                let targetUrl = extractYoutubeUrl(query);
-                let fullTitle = null;
-
-                if (!targetUrl) {
-                    const results = await searchYts(query);
-                    targetUrl = results[0]?.url;
-                    fullTitle = results[0]?.title;
-                    if (!targetUrl) throw new Error('empty');
-                }
+                const results = await searchYts(query);
+                const targetUrl = results[0]?.url;
+                const fullTitle = results[0]?.title;
+                if (!targetUrl) throw new Error('empty');
 
                 if (fullTitle) {
                     await sock.sendMessage(from, {
-                        text: `*ɴᴏʀᴀ ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ : ${toSmallCaps(fullTitle)}*`,
+                        text: `*ɴᴏʀᴀ ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ : ${toSmallCaps(cleanTitle(fullTitle))}*`,
                         edit: statusMsg.key
                     }).catch(() => {});
                 }
 
-                const data = await fetchJsonWithRetry(
-                    `${API_BASE}/api/yta?url=${encodeURIComponent(targetUrl)}`
+                await downloadAndSendAudio(sock, from, targetUrl, fullTitle, msg, statusMsg);
+            } catch (err) {
+                await sendCalmError(sock, from, msg, statusMsg, err, 'PLAY');
+            }
+        }
+    },
+    {
+        command: 'song',
+        aliases: ['songs', 'songsearch'],
+        category: 'downloader',
+        async execute(sock, msg, args, { reply, prefix, footerText }) {
+            const from = msg.key.remoteJid;
+            const query = args.join(' ').trim() || getQuotedText(msg);
+
+            if (!query) {
+                return reply(
+                    `*Provide a song name or YouTube link*\n` +
+                    `_Ex: ${prefix || '.'}song kiliye kiliye_\n` +
+                    `_Ex: ${prefix || '.'}song https://youtu.be/..._`
                 );
-                const info = data?.result;
-                const audioUrl = info?.audio_url || info?.download;
+            }
 
-                if (!audioUrl) throw new Error('empty');
+            // Direct YouTube link -> download & send audio immediately
+            const directUrl = extractYoutubeUrl(query);
+            if (directUrl) {
+                const quickTitle = await fetchQuickTitle(directUrl);
+                return downloadAndSendAudio(sock, from, directUrl, quickTitle, msg);
+            }
 
-                const finalTitle = info.title || fullTitle || 'YouTube Audio';
+            ensurePollListener(sock);
+            await sock.sendMessage(from, { react: { text: '🎵', key: msg.key } });
 
-                if (!fullTitle) {
-                    await sock.sendMessage(from, {
-                        text: `*ɴᴏʀᴀ ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ : ${toSmallCaps(finalTitle)}*`,
-                        edit: statusMsg.key
-                    }).catch(() => {});
-                }
+            try {
+                const results = (await searchYts(query)).slice(0, 8);
+                const pollOptions = results.map((v, i) => buildSearchPollOption(v, i));
 
-                await sock.sendMessage(from, { react: { text: '⬇️', key: msg.key } });
-
-                await sock.sendMessage(
+                const sent = await sock.sendMessage(
                     from,
                     {
-                        audio: { url: audioUrl },
-                        mimetype: 'audio/mpeg',
-                        ptt: false,
-                        fileName: `${cleanName(finalTitle)}.mp3`
+                        poll: {
+                            name: 'Song Search Results',
+                            values: pollOptions,
+                            selectableCount: 0 // Allow multiple selections; each song downloads only once
+                        }
                     },
                     { quoted: msg }
                 );
 
-                await sock.sendMessage(from, {
-                    text: `*ɴᴏʀᴀ ᴅᴏᴡɴʟᴏᴀᴅᴇᴅ : ${toSmallCaps(finalTitle)}*`,
-                    edit: statusMsg.key
-                }).catch(() => {});
+                const pollId = sent?.key?.id;
+                const encKey = sent?.message?.messageContextInfo?.messageSecret;
+                if (pollId) {
+                    savePendingPoll(pollId, {
+                        pollId,
+                        kind: 'song_search',
+                        from,
+                        results,
+                        footerText,
+                        encKey,
+                        optionHashes: pollOptions.map(sha256Hex)
+                    });
+                }
 
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-            } catch {
-                await sendCalmError(sock, from, msg, statusMsg);
+            } catch (err) {
+                await sendCalmError(sock, from, msg, null, err, 'SONG');
             }
         }
     },
@@ -252,22 +862,47 @@ module.exports = [
         command: 'yts',
         aliases: ['ytsearch'],
         category: 'downloader',
-        async execute(sock, msg, args, { reply, prefix }) {
+        async execute(sock, msg, args, { reply, prefix, footerText }) {
             const from = msg.key.remoteJid;
             const query = args.join(' ').trim();
-            if (!query) return reply(`⚠️ *Provide a search query!*\n_Ex: ${prefix || '.'}yts kiliye kiliye_`);
+            if (!query) return reply(`*Provide a search query*\n_Ex: ${prefix || '.'}yts imitadora funk_`);
 
+            ensurePollListener(sock);
             await sock.sendMessage(from, { react: { text: '🔎', key: msg.key } });
+
             try {
-                const results = (await searchYts(query)).slice(0, 5);
-                let out = `*◈ ʏᴏᴜᴛᴜʙᴇ ꜱᴇᴀʀᴄʜ*\n\n`;
-                results.forEach((v, i) => {
-                    out += `*${i + 1}. ${v.title}*\n⏱️ ${v.duration || 'N/A'} • 👤 ${v.channel || 'YouTube'}\n🔗 ${v.url}\n\n`;
-                });
-                await reply(out.trim());
+                const results = (await searchYts(query)).slice(0, 8);
+                const pollOptions = results.map((v, i) => buildSearchPollOption(v, i));
+
+                const sent = await sock.sendMessage(
+                    from,
+                    {
+                        poll: {
+                            name: 'YouTube Search Results',
+                            values: pollOptions,
+                            selectableCount: 1
+                        }
+                    },
+                    { quoted: msg }
+                );
+
+                const pollId = sent?.key?.id;
+                const encKey = sent?.message?.messageContextInfo?.messageSecret;
+                if (pollId) {
+                    savePendingPoll(pollId, {
+                        pollId,
+                        kind: 'search',
+                        from,
+                        results,
+                        footerText,
+                        encKey,
+                        optionHashes: pollOptions.map(sha256Hex)
+                    });
+                }
+
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-            } catch {
-                await sendCalmError(sock, from, msg);
+            } catch (err) {
+                await sendCalmError(sock, from, msg, null, err, 'YTS');
             }
         }
     }

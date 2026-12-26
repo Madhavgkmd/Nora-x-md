@@ -7,7 +7,7 @@ const MAX_RETRIES = 3;
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
-const NSFW_TYPES = ['sixtynine', 'anal', 'ass', 'bdsm', 'black', 'boobs'];
+const NSFW_TYPES = ['sixtynine', 'anal', 'ass', 'bdsm', 'blck', 'boobs'];
 
 async function sendCalmError(sock, from, msg) {
     try {

@@ -6,6 +6,9 @@ const { getSection, saveSection, onSync } = require('./lib/dbSync');
 
 // --- ⚙️ DYNAMIC PLUGIN ENGINE ---
 const commands = new Map();
+global.noraCommands = commands;
+global.noraConfig = config;
+
 const pluginsDir = path.join(__dirname, 'plugins');
 
 const loadPluginFile = (filePath, category) => {
@@ -77,6 +80,21 @@ const collectNumbers = (jids) => {
     return [...nums];
 };
 
+// Stop before stripping `editedMessage` so edit/revoke protocol packets are detected reliably
+const unwrapForProto = (m) => {
+    let cur = m;
+    for (let i = 0; i <= 8 && cur; i++) {
+        if (cur.deviceSentMessage?.message) cur = cur.deviceSentMessage.message;
+        else if (cur.ephemeralMessage?.message) cur = cur.ephemeralMessage.message;
+        else if (cur.viewOnceMessage?.message) cur = cur.viewOnceMessage.message;
+        else if (cur.viewOnceMessageV2?.message) cur = cur.viewOnceMessageV2.message;
+        else if (cur.viewOnceMessageV2Extension?.message) cur = cur.viewOnceMessageV2Extension.message;
+        else if (cur.documentWithCaptionMessage?.message) cur = cur.documentWithCaptionMessage.message;
+        else break;
+    }
+    return cur;
+};
+
 const unwrapMsg = (m) => {
     if (!m) return null;
     if (m.deviceSentMessage?.message) return unwrapMsg(m.deviceSentMessage.message);
@@ -91,6 +109,7 @@ const unwrapMsg = (m) => {
 
 // Always keep moderation hooks active even if mode is private
 const ALWAYS_RUN_BEFORE = new Set(['antimentiongrp', 'antistatus']);
+const attachedAntiGroupSockets = new WeakSet();
 
 // ==========================================
 // 💾 UNIFIED JSON DATABASE (nora_database.json + MongoDB)
@@ -117,6 +136,17 @@ global.saveDB = () => {
 module.exports = async (sock, chatUpdate) => {
     const { messages } = chatUpdate || {};
     if (!messages || messages.length === 0) return;
+
+    const uniquePlugins = Array.from(new Set(commands.values()));
+
+    // Attach antigroup `messages.update` listener immediately on first upsert per socket
+    if (sock && !attachedAntiGroupSockets.has(sock)) {
+        attachedAntiGroupSockets.add(sock);
+        const ag = commands.get('antigroup');
+        if (ag && typeof ag.init === 'function') {
+            try { ag.init(sock); } catch {}
+        }
+    }
 
     for (const msg of messages) {
         if (!msg?.message) continue;
@@ -203,29 +233,46 @@ module.exports = async (sock, chatUpdate) => {
             Boolean(ownerClean && candidateIds.some(id => id === ownerClean));
 
         const isOwner = isDirectOwner || isSudo;
-
-        if (candidateIds.some(id => bannedCleanList.includes(id)) && !isOwner) {
-            continue;
-        }
+        const isBanned = candidateIds.some(id => bannedCleanList.includes(id)) && !isOwner;
 
         const activeSettings = config.getSettings ? config.getSettings() : (config.settings || {});
         const rawBotName = activeSettings.botName || 'Nora x md';
         const footerText = `\n\n_ᴘᴏᴡᴇʀᴇᴅ ʙʏ ${toSmallCaps(rawBotName)}_`;
+        const isPrivateBlocked = activeSettings.mode === 'private' && !isOwner;
 
         const reply = async (text, opts = {}) => {
             await sock.sendMessage(from, { text: text + footerText, ...opts }, { quoted: msg });
         };
 
+        // 👁️ Universal `watch` hooks (antidelete, antiedit, autoreact, autotyping, autovoice)
+        const runWatchHooks = async (extraCtx = {}) => {
+            for (const plugin of uniquePlugins) {
+                if (typeof plugin.watch !== 'function') continue;
+                const pName = (plugin.command || plugin.name || '').toLowerCase();
+                try {
+                    await plugin.watch(sock, msg, {
+                        reply, activeSettings, commands, from, sender, senderNumber,
+                        isOwner, isDirectOwner, isSudo, isBanned, isPrivateBlocked,
+                        isGroup, config, footerText,
+                        isCmd: false, cmd: '', args: [], prefix: '', content: '',
+                        ...extraCtx
+                    });
+                } catch (err) {
+                    console.error(`❌ Error in watch hook (${pName}):`, err.message);
+                }
+            }
+        };
+
         const runBeforeHooks = async () => {
-            const restrictPrivate = activeSettings.mode === 'private' && !isOwner;
-            for (const plugin of new Set(commands.values())) {
+            for (const plugin of uniquePlugins) {
                 if (typeof plugin.before !== 'function') continue;
                 const pName = (plugin.command || plugin.name || '').toLowerCase();
-                if (restrictPrivate && !ALWAYS_RUN_BEFORE.has(pName)) continue;
+                if (isPrivateBlocked && !ALWAYS_RUN_BEFORE.has(pName)) continue;
 
                 try {
                     const handled = await plugin.before(sock, msg, {
-                        reply, activeSettings, commands, from, sender, senderNumber, isOwner, isDirectOwner, isSudo, config, footerText
+                        reply, activeSettings, commands, from, sender, senderNumber,
+                        isOwner, isDirectOwner, isSudo, isGroup, config, footerText
                     });
                     if (handled) return true;
                 } catch (err) {
@@ -235,6 +282,23 @@ module.exports = async (sock, chatUpdate) => {
             return false;
         };
 
+        // 🛡️ Intercept REVOKE / MESSAGE_EDIT even inside ephemeral / deviceSent wrappers
+        const protoRoot = unwrapForProto(msg.message);
+        const proto = protoRoot?.protocolMessage;
+        const protoType = proto?.type;
+        const isRevokeProto = protoType === 0 || protoType === 'REVOKE';
+        const isEditProto = Boolean(
+            protoType === 14 ||
+            protoType === 'MESSAGE_EDIT' ||
+            proto?.editedMessage ||
+            protoRoot?.editedMessage
+        );
+
+        if (isRevokeProto || isEditProto) {
+            await runWatchHooks({ isProtocolEvent: true });
+            continue;
+        }
+
         const unwrapped = unwrapMsg(msg.message);
         const content = unwrapped?.conversation ||
                         unwrapped?.extendedTextMessage?.text ||
@@ -242,15 +306,23 @@ module.exports = async (sock, chatUpdate) => {
                         unwrapped?.videoMessage?.caption ||
                         unwrapped?.documentMessage?.caption || '';
 
-        // Still run `before` hooks for non-text messages (status mentions, group statuses, stickers, voice notes)
         if (!content) {
-            await runBeforeHooks();
+            await runWatchHooks({ isCmd: false, content: '' });
+            if (!isBanned) {
+                await runBeforeHooks();
+            }
+            continue;
+        }
+
+        if (isBanned) {
+            await runWatchHooks({ isCmd: false, content });
             continue;
         }
 
         if (isGroup && activeSettings.antiLink && !isOwner) {
             const linkPattern = /(https?:\/\/[^\s]+|chat\.whatsapp\.com\/[^\s]+)/gi;
             if (linkPattern.test(content)) {
+                await runWatchHooks({ isCmd: false, content });
                 try {
                     await sock.sendMessage(from, { delete: msg.key });
                 } catch {}
@@ -268,8 +340,9 @@ module.exports = async (sock, chatUpdate) => {
         let args = [];
 
         const allValidCmds = Array.from(commands.keys());
+        const isEvalTrigger = content.trimStart().startsWith('>');
 
-        if (prefixList.includes('all') || prefixList.includes('ALL') || prefixList.includes('')) {
+        if (!isEvalTrigger && (prefixList.includes('all') || prefixList.includes('ALL') || prefixList.includes(''))) {
             const match = content.trim().match(/^([\s\S]{0,4}?)([a-zA-Z0-9_]+)(?:\s+(.*))?$/i);
             if (match) {
                 const possibleCmd = match[2].toLowerCase();
@@ -282,7 +355,7 @@ module.exports = async (sock, chatUpdate) => {
             }
         }
 
-        if (!isCmd) {
+        if (!isCmd && !isEvalTrigger) {
             const strictPrefixes = prefixList.filter(p => p.toLowerCase() !== 'all' && p !== '').sort((a, b) => b.length - a.length);
             usedPrefix = strictPrefixes.find(p => content.startsWith(p));
 
@@ -298,14 +371,14 @@ module.exports = async (sock, chatUpdate) => {
             }
         }
 
-        // 🎮 Plugin `before` hooks (Scramble, Quiz, Pokebattle, Mention, AntiStatus)
+        await runWatchHooks({ isCmd, cmd, args, prefix: usedPrefix, content });
+
         if (!isCmd) {
             await runBeforeHooks();
             continue;
         }
 
-        // 🔒 Private Mode Check (Owner & Sudo only)
-        if (activeSettings.mode === 'private' && !isOwner) {
+        if (isPrivateBlocked) {
             continue;
         }
 
@@ -315,7 +388,8 @@ module.exports = async (sock, chatUpdate) => {
         if (commands.has(cmd)) {
             try {
                 await commands.get(cmd).execute(sock, msg, args, {
-                    reply, prefix: usedPrefix, activeSettings, commands, from, sender, senderNumber, isOwner, isDirectOwner, isSudo, config, footerText
+                    reply, prefix: usedPrefix, activeSettings, commands, from, sender, senderNumber,
+                    isOwner, isDirectOwner, isSudo, isGroup, config, footerText
                 });
             } catch (err) {
                 console.error(`❌ Error in plugin ${cmd}:`, err);
