@@ -393,7 +393,7 @@ module.exports = [
     // 8. STORY AI
     {
         command: 'storyai',
-        aliases: ['story', 'writestory'],
+        aliases: [ 'writestory'],
         category: 'ai',
         async execute(sock, msg, args, { reply, prefix }) {
             const from = msg.key.remoteJid;
