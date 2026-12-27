@@ -43,7 +43,7 @@
     <td align="center"><a href="#modules"><b>🧩 Modules</b></a></td>
     <td align="center"><a href="#deploy"><b>🚀 Deploy</b></a></td>
     <td align="center"><a href="#config"><b>⚙️ Config</b></a></td>
-    <td align="center"><a href="#community"><b>💬 Community</b></a></td>
+    <td align="center"><a href="#community"><b>💬 WhatsApp</b></a></td>
   </tr>
 </table>
 
@@ -243,3 +243,46 @@ git clone [https://github.com/Madhavgkmd/Nora-x-md.git](https://github.com/Madha
 cd Nora-x-md
 npm install
 npm start
+```
+
+---
+
+<a id="community"></a>
+
+<div align="center">
+
+## 💬 WHATSAPP CHANNELS & SUPPORT GROUP
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <h4>📢 Official Channel</h4>
+      <a href="https://whatsapp.com/channel/0029Vb9YZFR4IBh98euQMO1E">
+        <img src="https://img.shields.io/badge/Join_Channel_1-25D366?style=for-the-badge&logo=whatsapp&logoColor=FFFFFF" alt="Official Channel" />
+      </a>
+      <br /><sub>Main Updates & Releases</sub>
+    </td>
+    <td align="center" width="33%">
+      <h4>⚡ Backup Channel</h4>
+      <a href="https://whatsapp.com/channel/0029Vb87dNXATRSs169S8c1t">
+        <img src="https://img.shields.io/badge/Join_Channel_2-128C7E?style=for-the-badge&logo=whatsapp&logoColor=FFFFFF" alt="Backup Channel" />
+      </a>
+      <br /><sub>News, Tips & Alerts</sub>
+    </td>
+    <td align="center" width="33%">
+      <h4>👥 Support Group</h4>
+      <a href="https://chat.whatsapp.com/FUFsLrWeBg91CnHx2Cll4T?s=cl&p=a&iam=2">
+        <img src="https://img.shields.io/badge/Join_Group-075E54?style=for-the-badge&logo=whatsapp&logoColor=FFFFFF" alt="Support Group" />
+      </a>
+      <br /><sub>Help, Testing & Chat</sub>
+    </td>
+  </tr>
+</table>
+
+<br />
+
+### 🦋 CRAFTED BY [MADHAV](https://github.com/Madhavgkmd)
+
+<sub>If you like <b>NORA X MD</b>, drop a ⭐ on GitHub!</sub>
+
+</div>
