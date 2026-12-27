@@ -43,7 +43,7 @@
     <td align="center"><a href="#modules"><b>🧩 Modules</b></a></td>
     <td align="center"><a href="#deploy"><b>🚀 Deploy</b></a></td>
     <td align="center"><a href="#config"><b>⚙️ Config</b></a></td>
-    <td align="center"><a href="#install"><b>💻 Setup</b></a></td>
+    <td align="center"><a href="#community"><b>💬 Community</b></a></td>
   </tr>
 </table>
 
