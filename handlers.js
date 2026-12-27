@@ -342,7 +342,7 @@ module.exports = async (sock, chatUpdate) => {
         const allValidCmds = Array.from(commands.keys());
         const isEvalTrigger = content.trimStart().startsWith('>');
 
-        if (!isEvalTrigger && (prefixList.includes('all') || prefixList.includes('ALL') || prefixList.includes(''))) {
+        if (!isEvalTrigger && (activeSettings.noPrefix || prefixList.includes('all') || prefixList.includes('ALL') || prefixList.includes(''))) {
             const match = content.trim().match(/^([\s\S]{0,4}?)([a-zA-Z0-9_]+)(?:\s+(.*))?$/i);
             if (match) {
                 const possibleCmd = match[2].toLowerCase();

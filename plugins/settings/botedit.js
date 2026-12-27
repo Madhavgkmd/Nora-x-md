@@ -1,3 +1,4 @@
+// File: plugins/settings/botedit.js
 const https = require('https');
 const axios = require('axios');
 const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
@@ -49,9 +50,9 @@ function escapeRegex(str) {
 const DEFAULT_AUTO_CFG = {
     autoreact: {
         enabled: false,
-        scope: 'all',          // 'all' | 'group' | 'dm'
-        trigger: 'all',        // 'all' | 'cmd' | 'keyword' | 'both'
-        mode: 'random',        // 'random' | 'fixed' | 'seq'
+        scope: 'all',
+        trigger: 'all',
+        mode: 'random',
         emoji: '❤️',
         emojis: [...DEFAULT_EMOJIS],
         keywords: {},
@@ -64,8 +65,8 @@ const DEFAULT_AUTO_CFG = {
     },
     autotyping: {
         enabled: false,
-        scope: 'all',          // 'all' | 'group' | 'dm'
-        trigger: 'all',        // 'all' | 'cmd'
+        scope: 'all',
+        trigger: 'all',
         durationMs: 3000,
         cooldownMs: 3000,
         ignoreOwner: false,
@@ -74,8 +75,8 @@ const DEFAULT_AUTO_CFG = {
     },
     autovoice: {
         enabled: false,
-        scope: 'all',          // 'all' | 'group' | 'dm'
-        trigger: 'all',        // 'all' | 'cmd'
+        scope: 'all',
+        trigger: 'all',
         durationMs: 3000,
         cooldownMs: 3000,
         ignoreOwner: false,
@@ -140,7 +141,6 @@ function persistSettings(activeSettings, config, patch) {
     }
 }
 
-// Runtime guards
 const reactCooldowns = new Map();
 const presenceCooldowns = new Map();
 const presenceTimers = new Map();
@@ -407,13 +407,18 @@ async function boteditWatch(sock, msg, ctx) {
 // ⚙️ INTERACTIVE .settings REPLY HANDLER
 // ==========================================
 const SETTINGS_ITEMS = [
-    { id: 1, key: 'autoreact',  label: 'ᴀᴜᴛᴏ-ʀᴇᴀᴄᴛ',   type: 'toggle' },
-    { id: 2, key: 'autotyping', label: 'ᴀᴜᴛᴏ-ᴛʏᴘɪɴɢ',  type: 'toggle' },
-    { id: 3, key: 'autovoice',  label: 'ᴀᴜᴛᴏ-ʀᴇᴄᴏʀᴅ',  type: 'toggle' },
-    { id: 4, key: 'rejectCall', label: 'ʀᴇᴊᴇᴄᴛ ᴄᴀʟʟ',  type: 'toggle' },
-    { id: 5, key: 'botName',    label: 'ʙᴏᴛ ɴᴀᴍᴇ',     type: 'text'   },
-    { id: 6, key: 'ownerName',  label: 'ᴏᴡɴᴇʀ ɴᴀᴍᴇ',   type: 'text'   },
-    { id: 7, key: 'menuImage',  label: 'ᴍᴇɴᴜ ɪᴍᴀɢᴇ',   type: 'image'  }
+    { id: 1,  key: 'autoreact',      label: 'ᴀᴜᴛᴏ-ʀᴇᴀᴄᴛ',         type: 'toggle' },
+    { id: 2,  key: 'autotyping',     label: 'ᴀᴜᴛᴏ-ᴛʏᴘɪɴɢ',        type: 'toggle' },
+    { id: 3,  key: 'autovoice',      label: 'ᴀᴜᴛᴏ-ʀᴇᴄᴏʀᴅ',        type: 'toggle' },
+    { id: 4,  key: 'rejectCall',     label: 'ʀᴇᴊᴇᴄᴛ ᴄᴀʟʟ',        type: 'toggle' },
+    { id: 5,  key: 'botName',        label: 'ʙᴏᴛ ɴᴀᴍᴇ',           type: 'text'   },
+    { id: 6,  key: 'ownerName',      label: 'ᴏᴡɴᴇʀ ɴᴀᴍᴇ',         type: 'text'   },
+    { id: 7,  key: 'menuImage',      label: 'ᴍᴇɴᴜ ɪᴍᴀɢᴇ',         type: 'image'  },
+    { id: 8,  key: 'noPrefix',       label: 'ɴᴏ-ᴘʀᴇꜰɪx',          type: 'toggle' },
+    { id: 9,  key: 'autoStatusView', label: 'ᴀᴜᴛᴏ ꜱᴛᴀᴛᴜꜱ ᴠɪᴇᴡ',   type: 'toggle' },
+    { id: 10, key: 'antiSpam',       label: 'ᴀɴᴛɪ-ꜱᴘᴀᴍ',          type: 'toggle' },
+    { id: 11, key: 'antiBot',        label: 'ᴀɴᴛɪ-ʙᴏᴛ',           type: 'toggle' },
+    { id: 12, key: 'autoMute',       label: 'ᴀᴜᴛᴏ-ᴍᴜᴛᴇ',          type: 'toggle' }
 ];
 
 function getToggleStatus(key, activeSettings) {
@@ -421,6 +426,11 @@ function getToggleStatus(key, activeSettings) {
     if (key === 'autotyping') return Boolean(autoCfg.autotyping.enabled);
     if (key === 'autovoice') return Boolean(autoCfg.autovoice.enabled);
     if (key === 'rejectCall') return Boolean(activeSettings?.rejectCall);
+    if (key === 'noPrefix') return Boolean(activeSettings?.noPrefix);
+    if (key === 'autoStatusView') return Boolean(activeSettings?.autoStatusView);
+    if (key === 'antiSpam') return Boolean(activeSettings?.antiSpam);
+    if (key === 'antiBot') return Boolean(activeSettings?.antiBot);
+    if (key === 'autoMute') return Boolean(activeSettings?.autoMute);
     return false;
 }
 
@@ -431,6 +441,18 @@ function setToggleStatus(key, val, activeSettings, config, sock) {
     else if (key === 'rejectCall') {
         persistSettings(activeSettings, config, { rejectCall: val });
         if (sock) sock.__noraSettingsRef = activeSettings;
+    } else if (key === 'noPrefix') {
+        persistSettings(activeSettings, config, { noPrefix: val });
+    } else if (key === 'autoStatusView') {
+        persistSettings(activeSettings, config, { autoStatusView: val });
+        if (sock) sock.__noraStatusSettingsRef = activeSettings;
+    } else if (key === 'antiSpam') {
+        persistSettings(activeSettings, config, { antiSpam: val });
+    } else if (key === 'antiBot') {
+        persistSettings(activeSettings, config, { antiBot: val });
+    } else if (key === 'autoMute') {
+        persistSettings(activeSettings, config, { autoMute: val });
+        if (sock) sock.__noraStatusSettingsRef = activeSettings;
     }
 }
 
@@ -455,7 +477,7 @@ async function handleSettingsReply(sock, msg, { activeSettings, config, from, is
     const send = (t) => sock.sendMessage(from, { text: t + (footerText || '') }, { quoted: msg });
 
     if (session.step === 'main') {
-        if (!/^[1-7]$/.test(text)) return false;
+        if (!/^(?:[1-9]|1[0-2])$/.test(text)) return false;
         const item = SETTINGS_ITEMS[parseInt(text, 10) - 1];
         if (!item) return false;
 
@@ -600,16 +622,21 @@ module.exports = [
             const menuText =
                 `╭━━〔 *⚙️ ɴᴏʀᴀ ꜱᴇᴛᴛɪɴɢꜱ* 〕━━╮\n` +
                 `┃\n` +
-                `┃  *1.* ᴀᴜᴛᴏ-ʀᴇᴀᴄᴛ   : ${st(autoCfg.autoreact.enabled)}\n` +
-                `┃  *2.* ᴀᴜᴛᴏ-ᴛʏᴘɪɴɢ  : ${st(autoCfg.autotyping.enabled)}\n` +
-                `┃  *3.* ᴀᴜᴛᴏ-ʀᴇᴄᴏʀᴅ  : ${st(autoCfg.autovoice.enabled)}\n` +
-                `┃  *4.* ʀᴇᴊᴇᴄᴛ ᴄᴀʟʟ  : ${st(activeSettings?.rejectCall)}\n` +
-                `┃  *5.* ʙᴏᴛ ɴᴀᴍᴇ     : ${botName}\n` +
-                `┃  *6.* ᴏᴡɴᴇʀ ɴᴀᴍᴇ   : ${ownerName}\n` +
-                `┃  *7.* ᴍᴇɴᴜ ɪᴍᴀɢᴇ   : ${imgStatus}\n` +
+                `┃  *1.* ᴀᴜᴛᴏ-ʀᴇᴀᴄᴛ    : ${st(autoCfg.autoreact.enabled)}\n` +
+                `┃  *2.* ᴀᴜᴛᴏ-ᴛʏᴘɪɴɢ   : ${st(autoCfg.autotyping.enabled)}\n` +
+                `┃  *3.* ᴀᴜᴛᴏ-ʀᴇᴄᴏʀᴅ   : ${st(autoCfg.autovoice.enabled)}\n` +
+                `┃  *4.* ʀᴇᴊᴇᴄᴛ ᴄᴀʟʟ   : ${st(activeSettings?.rejectCall)}\n` +
+                `┃  *5.* ʙᴏᴛ ɴᴀᴍᴇ      : ${botName}\n` +
+                `┃  *6.* ᴏᴡɴᴇʀ ɴᴀᴍᴇ    : ${ownerName}\n` +
+                `┃  *7.* ᴍᴇɴᴜ ɪᴍᴀɢᴇ    : ${imgStatus}\n` +
+                `┃  *8.* ɴᴏ-ᴘʀᴇꜰɪx     : ${st(activeSettings?.noPrefix)}\n` +
+                `┃  *9.* ꜱᴛᴀᴛᴜꜱ ᴠɪᴇᴡ   : ${st(activeSettings?.autoStatusView)}\n` +
+                `┃  *10.* ᴀɴᴛɪ-ꜱᴘᴀᴍ    : ${st(activeSettings?.antiSpam)}\n` +
+                `┃  *11.* ᴀɴᴛɪ-ʙᴏᴛ     : ${st(activeSettings?.antiBot)}\n` +
+                `┃  *12.* ᴀᴜᴛᴏ-ᴍᴜᴛᴇ    : ${st(activeSettings?.autoMute)}\n` +
                 `┃\n` +
                 `╰━━━━━━━━━━━━━━━━━━━━╯\n\n` +
-                `_Reply to this message with a number (*1-7*)!_` +
+                `_Reply to this message with a number (*1-12*)!_` +
                 (footerText || '');
 
             const sent = await sock.sendMessage(from, { text: menuText }, { quoted: msg });
