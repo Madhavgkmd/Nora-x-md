@@ -1,9 +1,14 @@
+// File: plugins/devotion/devotion.js
 const axios = require('axios');
 
-const API_BASE = (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '');
+const API_BASES = [
+    (process.env.NORA_API || 'https://nora-api-3u2w.onrender.com').replace(/\/+$/, ''),
+    (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '')
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
 const CALM_ERROR = '⚠️ Something went wrong. Please try again in a moment.';
 const NORA_FOOTER = '\n\n_ᴘᴏᴡᴇʀᴇᴅ ʙʏ ɴᴏʀᴀ x ᴍᴅ_';
-const MAX_RETRIES = 3;
+const MAX_RETRIES = 2;
 const MAX_MSG_LEN = 3800;
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
@@ -34,17 +39,21 @@ async function sendCalmError(sock, from, msg) {
     } catch {}
 }
 
-async function fetchWithRetry(url, timeout = 30000) {
-    for (let i = 1; i <= MAX_RETRIES; i++) {
-        try {
-            const { data } = await axios.get(url, { timeout });
-            if (data && data.status && data.result) return data;
-            throw new Error('empty');
-        } catch (err) {
-            if (i === MAX_RETRIES) throw err;
-            await sleep(1200);
+async function fetchWithRetry(apiPath, timeout = 30000) {
+    let lastErr = null;
+    for (const base of API_BASES) {
+        for (let i = 1; i <= MAX_RETRIES; i++) {
+            try {
+                const { data } = await axios.get(`${base}${apiPath}`, { timeout });
+                if (data && data.status && data.result) return data;
+                throw new Error('empty');
+            } catch (err) {
+                lastErr = err;
+                if (i < MAX_RETRIES) await sleep(1200);
+            }
         }
     }
+    throw lastErr || new Error('all_apis_failed');
 }
 
 async function sendLongText(sock, from, msg, text, footer) {
@@ -110,11 +119,11 @@ module.exports = [
             await sock.sendMessage(from, { react: { text: '🕉️', key: msg.key } });
 
             try {
-                const url = verse
-                    ? `${API_BASE}/api/gita?chapter=${chapter}&verse=${verse}`
-                    : `${API_BASE}/api/gita?chapter=${chapter}`;
+                const apiPath = verse
+                    ? `/api/gita?chapter=${chapter}&verse=${verse}`
+                    : `/api/gita?chapter=${chapter}`;
 
-                const data = await fetchWithRetry(url);
+                const data = await fetchWithRetry(apiPath);
                 const r = data.result;
 
                 let out = '';
@@ -174,11 +183,11 @@ module.exports = [
             await sock.sendMessage(from, { react: { text: '☪️', key: msg.key } });
 
             try {
-                const url = ayah
-                    ? `${API_BASE}/api/quran?surah=${surah}&ayah=${ayah}`
-                    : `${API_BASE}/api/quran?surah=${surah}`;
+                const apiPath = ayah
+                    ? `/api/quran?surah=${surah}&ayah=${ayah}`
+                    : `/api/quran?surah=${surah}`;
 
-                const data = await fetchWithRetry(url, 45000);
+                const data = await fetchWithRetry(apiPath, 45000);
                 const r = data.result;
 
                 let out = '';
@@ -234,7 +243,7 @@ module.exports = [
 
             try {
                 const data = await fetchWithRetry(
-                    `${API_BASE}/api/bible?q=${encodeURIComponent(query)}`,
+                    `/api/bible?q=${encodeURIComponent(query)}`,
                     45000
                 );
                 const r = data.result;
@@ -283,7 +292,7 @@ module.exports = [
                 const kanda = tokens[0].toLowerCase();
 
                 if (kanda === 'list' || kanda === 'kandas') {
-                    const data = await fetchWithRetry(`${API_BASE}/api/ramayana?kanda=list`);
+                    const data = await fetchWithRetry('/api/ramayana?kanda=list');
                     const list = Array.isArray(data.result) ? data.result : [];
                     if (!list.length) throw new Error('empty');
 
@@ -302,11 +311,11 @@ module.exports = [
                 const chapter = tokens[1] ? parseInt(tokens[1], 10) : 1;
                 const verse = tokens[2] ? parseInt(tokens[2], 10) : null;
 
-                const url = verse
-                    ? `${API_BASE}/api/ramayana?kanda=${encodeURIComponent(kanda)}&chapter=${chapter}&verse=${verse}`
-                    : `${API_BASE}/api/ramayana?kanda=${encodeURIComponent(kanda)}&chapter=${chapter}`;
+                const apiPath = verse
+                    ? `/api/ramayana?kanda=${encodeURIComponent(kanda)}&chapter=${chapter}&verse=${verse}`
+                    : `/api/ramayana?kanda=${encodeURIComponent(kanda)}&chapter=${chapter}`;
 
-                const data = await fetchWithRetry(url, 45000);
+                const data = await fetchWithRetry(apiPath, 45000);
                 const r = data.result;
 
                 const kandaTitle = String(r.kanda || kanda)

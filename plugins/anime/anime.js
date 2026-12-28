@@ -1,6 +1,11 @@
+// File: plugins/anime/anime.js
 const axios = require('axios');
 
-const API_BASE = (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '');
+const API_BASES = [
+    (process.env.NORA_API || 'https://nora-api-3u2w.onrender.com').replace(/\/+$/, ''),
+    (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '')
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
 const CALM_ERROR = '⚠️ Something went wrong. Please try again in a moment.';
 
 async function sendCalmError(sock, from, msg) {
@@ -11,14 +16,39 @@ async function sendCalmError(sock, from, msg) {
 }
 
 async function fetchAnimeApi(endpoint, timeoutMs = 30000) {
-    const res = await fetch(`${API_BASE}/api/${endpoint}`, {
-        headers: { 'User-Agent': 'Mozilla/5.0' },
-        signal: AbortSignal.timeout(timeoutMs)
-    });
-    if (!res.ok) throw new Error('failed');
-    const data = await res.json();
-    if (!data?.status || !data?.result) throw new Error('empty');
-    return data.result;
+    let lastErr = null;
+    for (const base of API_BASES) {
+        try {
+            const res = await fetch(`${base}/api/${endpoint}`, {
+                headers: { 'User-Agent': 'Mozilla/5.0' },
+                signal: AbortSignal.timeout(timeoutMs)
+            });
+            if (!res.ok) throw new Error('failed');
+            const data = await res.json();
+            if (data?.status && data?.result) return data.result;
+            throw new Error('empty');
+        } catch (err) {
+            lastErr = err;
+        }
+    }
+    throw lastErr || new Error('all_apis_failed');
+}
+
+async function fetchAnimeBuffer(endpoint, timeoutMs = 20000) {
+    let lastErr = null;
+    for (const base of API_BASES) {
+        try {
+            const { data } = await axios.get(`${base}/api/${endpoint}`, {
+                responseType: 'arraybuffer',
+                headers: { 'User-Agent': 'Mozilla/5.0' },
+                timeout: timeoutMs
+            });
+            if (data && data.byteLength > 100) return Buffer.from(data);
+        } catch (err) {
+            lastErr = err;
+        }
+    }
+    throw lastErr || new Error('all_apis_failed');
 }
 
 function createImageCommand(command, endpoint, title, aliases = []) {
@@ -127,18 +157,13 @@ module.exports = [
             await sock.sendMessage(from, { react: { text: '⏳', key: msg.key } });
 
             try {
-                const { data } = await axios.get(`${API_BASE}/api/waifu`, {
-                    responseType: 'arraybuffer',
-                    headers: { 'User-Agent': 'Mozilla/5.0' },
-                    timeout: 20000
-                });
-
+                const buffer = await fetchAnimeBuffer('waifu');
                 const caption = `*◈ ᴡᴀɪꜰᴜ*` + (footerText || '\n_ᴘᴏᴡᴇʀᴇᴅ ʙʏ ɴᴏʀᴀ_');
 
                 await sock.sendMessage(
                     from,
                     {
-                        image: Buffer.from(data),
+                        image: buffer,
                         caption
                     },
                     { quoted: msg }

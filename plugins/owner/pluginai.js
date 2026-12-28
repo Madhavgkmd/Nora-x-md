@@ -1,3 +1,4 @@
+// File: plugins/owner/pluginai.js
 const axios = require('axios');
 const vm = require('vm');
 const { getSection, saveSection, onSync } = require('../../lib/dbSync');
@@ -6,8 +7,11 @@ const { getSection, saveSection, onSync } = require('../../lib/dbSync');
 // Set to true only if you want Sudo users to access PluginAI as well
 const ALLOW_SUDO = false;
 
-const GPT4_API_URL = 'https://kiraxmd-api.onrender.com/api/gpt4';
-const GEMINI_API_URL = 'https://kiraxmd-api.onrender.com/api/gemini';
+const API_BASES = [
+    (process.env.NORA_API || 'https://nora-api-3u2w.onrender.com').replace(/\/+$/, ''),
+    (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '')
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
 const GPT4_MODELS = ['2.3', '4.3', '5.6', '8.8', '12', '33', '98'];
 const DEFAULT_GPT4_MODEL = '5.6';
 
@@ -26,42 +30,48 @@ const MAX_HISTORY_MESSAGES = 40;
 const API_TIMEOUT_MS = 35000;
 const FALLBACK_TIMEOUT_MS = 22000;
 const TEST_TIMEOUT_MS = 18000;
+const PROBE_TIMEOUT_MS = 10000;
 
-// Compact, accurate NORA X MD architecture knowledge base
+// Compact, accurate NORA X MD architecture + API/JSON plugin builder spec
 const NORA_FULL_SPEC = [
-    'You are the dedicated plugin developer AI for NORA X MD (Node.js CommonJS WhatsApp bot using @whiskeysockets/baileys, ~256 MiB RAM Linux container).',
+    'You are the dedicated advanced plugin developer AI for NORA X MD (Node.js CommonJS WhatsApp bot using @whiskeysockets/baileys, ~256 MiB RAM Linux container).',
     'STRICT SCOPE: Answer ONLY questions about creating, editing, debugging, or explaining NORA X MD plugins and architecture. If asked unrelated casual chat, briefly reply to use `.chatbot`.',
     'Never mention any other bot name or external creator name, even as an example. Never output HTML tags like <badge>.',
     '',
     'NORA X MD ARCHITECTURE:',
     '- index.js: Baileys socket init, MongoDB session restore, forwards messages.upsert to handlers.js.',
-    '- handlers.js: Auto-loads plugins/ and subfolders. Exports global.noraCommands (Map) & global.noraConfig. Sets global.sudoUsers, global.bannedUsers, global.saveDB(). Hooks: execute(sock,msg,args,ctx), before(sock,msg,ctx) [non-cmd; ALWAYS_RUN_BEFORE: antimentiongrp, antistatus], watch(sock,msg,ctx) [all msgs incl. REVOKE/MESSAGE_EDIT].',
+    '- handlers.js: Auto-loads plugins/ and subfolders. Exports global.noraCommands (Map) & global.noraConfig. Hooks: execute(sock,msg,args,ctx), before(sock,msg,ctx), watch(sock,msg,ctx).',
     '- ctx in execute: { reply, prefix, activeSettings, commands, from, sender, senderNumber, isOwner, isDirectOwner, isSudo, isGroup, config, footerText }.',
-    '- config.js: config.ownerNumber, config.getSettings()/config.settings ({ botName, mode: public|private, prefix, antiLink, menuImage }), config.saveUser().',
     '- lib/dbSync.js: getSection(key, defaultObj), saveSection(key, data), onSync(key, cb) -> persists to nora_database.json + MongoDB.',
     '- lib/nora.js (lowercase n): exports { Nora, mode, beginCapture, endCapture }.',
     '  Nora({ pattern, alias, fromMe, desc, type }, async (m, match) => { ... })',
     '  fromMe: mode follows public/private; fromMe: true restricts to owner/sudo.',
     '  m helpers: m.sock, m.msg, m.from, m.sender, m.senderNumber, m.isGroup, m.isOwner, m.isDirectOwner, m.isSudo, m.prefix, m.args, m.match, m.text, m.commands, m.config, m.reply_message (null or { msg, text, sender, stanzaId, isImage, isVideo, isAudio, isSticker, isDocument }), await m.reply(text, { noFooter, mentions }) -> returns sent with sent.edit(newText) & sent.delete(), await m.react(emoji).',
-    '- plugins/owner/pluginManager.js: Owner-only `><code>` live eval/connector (saves to plugins/custom/<name>.js + MongoDB custom_plugins), strict Gist-only `.plugin <gist-url>`, `.plugins`, `.delplugin <name>`, `.plugin code <name>`.',
-    '- Key plugins: owner/antigroup.js (antigroup, antidelete, antiedit, autoreact, autotyping, autovoice), owner/antimentiongrp.js (antimentiongrp, antistatus), owner/pluginai.js (pluginai), Group/mention.js (mention, mentionset), ai/chatbot.js (chatbot).',
-    '- Installed packages only (avoid new npm deps): axios, fs-extra, os, path, child_process, util, vm, ffmpeg-static, @whiskeysockets/baileys (downloadContentFromMessage, jidNormalizedUser). Keep RAM light.',
+    '- Installed packages only (no new npm deps): axios, fs-extra, os, path, child_process, util, vm, ffmpeg-static, @whiskeysockets/baileys (downloadContentFromMessage, jidNormalizedUser). Keep RAM light.',
+    '',
+    'API & JSON PLUGIN RULES (MULTI-ADVANCED):',
+    '- When user gives an API URL and/or JSON response, inspect EVERY field in the JSON carefully and map the exact keys (e.g., data.result, data.url, arrays, nested objects).',
+    '- Use `const axios = require("axios");` with `encodeURIComponent(query)` and `timeout: 30000`.',
+    '- Support multiple commands in one file if user gives multiple endpoints/types (multiple `Nora({...})` blocks or `module.exports = [...]` when requested).',
+    '- Detect media URLs in JSON: send images with `m.sock.sendMessage(m.from, { image: { url }, caption }, { quoted: m.msg })`, videos with `{ video: { url }, mimetype: "video/mp4", caption }`, audio with `{ audio: { url }, mimetype: "audio/mpeg" }`, documents with `{ document: { url }, mimetype, fileName, caption }`.',
+    '- Always include input validation (fallback to `m.reply_message?.text`), `await m.react("⏳")` -> `✅` / `❌`, clean stylish WhatsApp formatting, and safe `try/catch` error handling.',
     '',
     'OUTPUT RULES:',
-    '- Default: short single-file Nora({...}) plugin starting with: const { Nora, mode } = require("../lib/nora"); (pluginManager auto-adjusts path to ../../lib/nora).',
+    '- Default: clean single-file Nora({...}) plugin starting with: const { Nora, mode } = require("../lib/nora"); (pluginManager auto-adjusts path to ../../lib/nora).',
     '- Exact casing REQUIRED: `Nora` (capital N), `fromMe` (capital M), `m.senderNumber`, `m.isGroup`, `m.isOwner`, `m.isDirectOwner`, `m.isSudo`, `lib/nora` (lowercase).',
-    '- Only add alias: [...] if asked. Only use module.exports = { command, aliases, category, execute, before/watch } when user explicitly needs hooks or a standalone file in plugins/<folder>/.',
-    '- Tell user to paste the code with leading `>` to install live, then run `.cmdname` (dot prefix, never `>cmdname`).'
+    '- Only use module.exports = { command, aliases, category, execute, before/watch } or module.exports = [...] when user explicitly asks for hooks or a standalone plugins/<folder>/ file.',
+    '- End with a 1-line note: paste with leading `>` to install live, then run `.cmdname`.'
 ].join('\n');
 
 const NORA_COMPACT_SPEC = [
-    'NORA X MD plugin dev AI (plugin questions only; zero other bot/creator names; no <badge> tags).',
-    'Default format: const { Nora, mode } = require("../lib/nora");',
-    'Nora({ pattern: "cmd", fromMe: mode, desc: "...", type: "utility" }, async (m, match) => { /* m.reply, sent.edit, sent.delete, m.react, m.reply_message?.text, m.args, m.match, m.from, m.senderNumber, m.isGroup, m.isOwner, m.sock */ });',
-    'Use exact casing: Nora, fromMe, m.senderNumber, m.isGroup, m.isOwner, lib/nora. Install with `>code`, run with `.cmd` (never `>cmd`). Zero extra npm deps.'
+    'NORA X MD advanced plugin dev AI (plugin/API questions only; no other bot/creator names; no <badge> tags).',
+    'Format: const axios = require("axios"); const { Nora, mode } = require("../lib/nora");',
+    'Nora({ pattern: "cmd", alias: [], fromMe: mode, desc: "...", type: "utility" }, async (m, match) => { /* m.reply, m.react, m.reply_message?.text, m.sock.sendMessage */ });',
+    'If API URL/JSON is provided, map exact JSON keys, send media via m.sock.sendMessage if URLs are images/videos/audio, support multi-commands if multiple endpoints exist, wrap in try/catch.',
+    'Exact casing: Nora, fromMe, m.senderNumber, m.isGroup, m.isOwner, lib/nora. Install with `>code`, run with `.cmd`.'
 ].join('\n');
 
-const NORA_TINY_SPEC = 'Reply with a short NORA X MD JS plugin using: const { Nora, mode } = require("../lib/nora"); Nora({ pattern: "cmd", fromMe: mode, desc: "...", type: "utility" }, async (m, match) => { await m.reply("..."); }); Keep exact casing (Nora, fromMe, lib/nora). Run with .cmdname.';
+const NORA_TINY_SPEC = 'Reply with a clean NORA X MD JS plugin using: const axios = require("axios"); const { Nora, mode } = require("../lib/nora"); Nora({ pattern: "cmd", fromMe: mode, desc: "...", type: "utility" }, async (m, match) => { ... }); Map exact JSON keys if API/JSON is given. Keep exact casing (Nora, fromMe, lib/nora). Run with .cmdname.';
 
 const DEFAULT_STORE = {
     enabled: true,
@@ -105,7 +115,6 @@ function normalizeStore(raw) {
     if (r.histories && typeof r.histories === 'object') {
         for (const [k, entry] of Object.entries(r.histories)) {
             if (!entry || !Array.isArray(entry.messages)) continue;
-            // Auto-clean previously poisoned UTC clock replies from saved history
             const msgs = entry.messages
                 .filter((m) => (
                     m &&
@@ -292,6 +301,145 @@ function appendUserTurn(userKey, userText, assistantText) {
 }
 
 // ==========================================
+// 🔎 SMART API & JSON ANALYZER (Compacts large JSON + Live API Probe)
+// ==========================================
+function compactJsonSample(val, depth = 0) {
+    if (depth > 3) return '...';
+    if (val === null || val === undefined) return val;
+    if (typeof val === 'string') {
+        return val.length > 90 ? `${val.slice(0, 87)}...` : val;
+    }
+    if (typeof val === 'number' || typeof val === 'boolean') return val;
+    if (Array.isArray(val)) {
+        if (!val.length) return [];
+        const sample = val.slice(0, 2).map((item) => compactJsonSample(item, depth + 1));
+        if (val.length > 2) sample.push(`...(${val.length} items)`);
+        return sample;
+    }
+    if (typeof val === 'object') {
+        const out = {};
+        const entries = Object.entries(val).slice(0, 12);
+        for (const [k, v] of entries) {
+            out[k] = compactJsonSample(v, depth + 1);
+        }
+        if (Object.keys(val).length > 12) out['...'] = `${Object.keys(val).length - 12} more keys`;
+        return out;
+    }
+    return String(val);
+}
+
+function extractUrls(text) {
+    const matches = String(text || '').match(/https?:\/\/[^\s"'<>`)\]]+/gi) || [];
+    return [...new Set(matches.map((u) => u.replace(/[.,;!?]+$/, '')))];
+}
+
+function extractInlineJsonBlocks(text) {
+    const s = String(text || '');
+    const blocks = [];
+    let start = -1;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+
+    for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        if (inStr) {
+            if (esc) esc = false;
+            else if (ch === '\\') esc = true;
+            else if (ch === '"') inStr = false;
+            continue;
+        }
+        if (ch === '"') {
+            inStr = true;
+            continue;
+        }
+        if (ch === '{' || ch === '[') {
+            if (depth === 0) start = i;
+            depth++;
+        } else if (ch === '}' || ch === ']') {
+            depth--;
+            if (depth === 0 && start !== -1) {
+                const candidate = s.slice(start, i + 1);
+                if (candidate.length >= 10) {
+                    try {
+                        const parsed = JSON.parse(candidate);
+                        if (parsed && typeof parsed === 'object') {
+                            blocks.push({ raw: candidate, compact: compactJsonSample(parsed) });
+                        }
+                    } catch {}
+                }
+                start = -1;
+            }
+        }
+    }
+    return blocks;
+}
+
+async function probeApiUrlSafe(url) {
+    try {
+        const res = await axios.get(url, {
+            timeout: PROBE_TIMEOUT_MS,
+            maxContentLength: 2 * 1024 * 1024,
+            headers: { 'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json, */*' }
+        });
+        const ct = String(res.headers['content-type'] || '').toLowerCase();
+        if (ct.includes('application/json') || (res.data && typeof res.data === 'object')) {
+            const compact = JSON.stringify(compactJsonSample(res.data));
+            return { kind: 'json', preview: compact.slice(0, 700) };
+        }
+        if (ct.startsWith('image/') || ct.startsWith('video/') || ct.startsWith('audio/')) {
+            return { kind: 'binary', contentType: ct };
+        }
+        return { kind: 'text', contentType: ct, preview: String(res.data || '').slice(0, 200) };
+    } catch {
+        return null;
+    }
+}
+
+async function enrichPromptWithApiAndJson(userPrompt, quotedText = '', forceProbe = false) {
+    const combined = `${userPrompt}\n${quotedText}`;
+    const urls = extractUrls(combined);
+    const jsonBlocks = extractInlineJsonBlocks(combined);
+
+    let cleanUserPrompt = userPrompt;
+    if (jsonBlocks.length) {
+        for (const jb of jsonBlocks) {
+            if (jb.raw.length > 450 && cleanUserPrompt.includes(jb.raw)) {
+                cleanUserPrompt = cleanUserPrompt.replace(jb.raw, JSON.stringify(jb.compact));
+            }
+        }
+    }
+
+    const extraNotes = [];
+    if (urls.length) {
+        extraNotes.push(`Detected API URL(s): ${urls.slice(0, 4).join(', ')}`);
+    }
+
+    // Live-probe up to 2 API URLs if user didn't already paste JSON (or if forceProbe is true)
+    if (urls.length && (!jsonBlocks.length || forceProbe)) {
+        for (const u of urls.slice(0, 2)) {
+            const probed = await probeApiUrlSafe(u);
+            if (!probed) continue;
+            if (probed.kind === 'json') {
+                extraNotes.push(`Live JSON from ${u}: ${probed.preview}`);
+            } else if (probed.kind === 'binary') {
+                extraNotes.push(`Live Response from ${u}: direct binary media (${probed.contentType}) — use responseType: "arraybuffer" or { url }.`);
+            }
+        }
+    }
+
+    let finalPrompt = quotedText
+        ? `Quoted context:\n"""\n${quotedText.slice(0, 900)}\n"""\n\nTask:\n${cleanUserPrompt}`
+        : cleanUserPrompt;
+
+    if (extraNotes.length) {
+        finalPrompt += `\n\n[API/JSON ANALYSIS]\n${extraNotes.join('\n')}`;
+    }
+
+    return finalPrompt;
+}
+
+// ==========================================
 // 🧹 AUTO-FIX CASING & SYNTAX VALIDATOR
 // ==========================================
 function fixPluginCasing(text) {
@@ -353,7 +501,7 @@ function inspectPluginSnippet(rawInput) {
 }
 
 // ==========================================
-// 🔌 GET API BUILDER (Clock Guard + Multi-Model Fallback)
+// 🔌 GET API BUILDER (Dual Server + Multi-Model Fallback)
 // ==========================================
 function buildSpecPrompt(specText, history, currentPrompt, encodedBudget) {
     const latestBlock = `User: ${currentPrompt}\nAssistant:`;
@@ -397,12 +545,12 @@ function extractApiResult(data) {
     return fixPluginCasing(cleaned);
 }
 
-async function requestSingleEndpoint(apiName, modelVer, promptText, timeoutMs = API_TIMEOUT_MS) {
+async function requestSingleEndpoint(baseUrl, apiName, modelVer, promptText, timeoutMs = API_TIMEOUT_MS) {
     const encoded = encodeURIComponent(promptText);
     const model = modelVer || DEFAULT_GPT4_MODEL;
     const url = apiName === 'gemini'
-        ? `${GEMINI_API_URL}?q=${encoded}`
-        : `${GPT4_API_URL}?prompt=${encoded}&model=${encodeURIComponent(model)}`;
+        ? `${baseUrl}/api/gemini?q=${encoded}`
+        : `${baseUrl}/api/gpt4?prompt=${encoded}&model=${encodeURIComponent(model)}`;
 
     const res = await axios.get(url, {
         timeout: timeoutMs,
@@ -430,6 +578,7 @@ async function callWithFallback(history, currentPrompt) {
             timeout: API_TIMEOUT_MS,
             tiers: [
                 { name: 'full', spec: NORA_FULL_SPEC, budget: MAX_ENCODED_FULL },
+                { name: 'compact', spec: NORA_COMPACT_SPEC, budget: MAX_ENCODED_COMPACT },
                 { name: 'tiny', spec: NORA_TINY_SPEC, budget: 0 }
             ]
         },
@@ -454,29 +603,33 @@ async function callWithFallback(history, currentPrompt) {
     let clockHits = 0;
     const tried = [];
 
-    for (const target of targets) {
-        const label = target.api === 'gemini' ? 'gemini' : `gpt4:${target.model}`;
-        tried.push(label);
+    for (const baseUrl of API_BASES) {
+        const hostTag = baseUrl.includes('nora-api') ? 'nora' : 'kira';
 
-        for (const t of target.tiers) {
-            const payload = buildSpecPrompt(t.spec, history, currentPrompt, t.budget);
-            try {
-                const text = await requestSingleEndpoint(target.api, target.model, payload, target.timeout);
-                if (isBogusClockReply(text, currentPrompt)) {
-                    clockHits++;
-                    console.log(`[PLUGINAI] Ignored UTC clock reply from ${label} (${t.name})`);
-                    lastErr = new Error(`Backend ${label} returned UTC clock instead of AI text`);
-                    continue;
+        for (const target of targets) {
+            const label = `${hostTag}/${target.api === 'gemini' ? 'gemini' : `gpt4:${target.model}`}`;
+            tried.push(label);
+
+            for (const t of target.tiers) {
+                const payload = buildSpecPrompt(t.spec, history, currentPrompt, t.budget);
+                try {
+                    const text = await requestSingleEndpoint(baseUrl, target.api, target.model, payload, target.timeout);
+                    if (isBogusClockReply(text, currentPrompt)) {
+                        clockHits++;
+                        console.log(`[PLUGINAI] Ignored UTC clock reply from ${label} (${t.name})`);
+                        lastErr = new Error(`Backend ${label} returned UTC clock instead of AI text`);
+                        continue;
+                    }
+                    return { text, source: label, tier: t.name };
+                } catch (err) {
+                    lastErr = err;
+                    const status = err?.response?.status;
+                    console.log(`[PLUGINAI] ${label} (${t.name}) failed: ${status || err.message}`);
+                    if (status === 400 || status === 413 || status === 414 || status === 431) {
+                        continue;
+                    }
+                    break;
                 }
-                return { text, source: label, tier: t.name };
-            } catch (err) {
-                lastErr = err;
-                const status = err?.response?.status;
-                console.log(`[PLUGINAI] ${label} (${t.name}) failed: ${status || err.message}`);
-                if (status === 400 || status === 413 || status === 414 || status === 431) {
-                    continue;
-                }
-                break;
             }
         }
     }
@@ -491,6 +644,7 @@ async function callWithFallback(history, currentPrompt) {
 
 async function runModelsDiagnostic(targetArg = '') {
     const mode = String(targetArg || '').toLowerCase().trim();
+    const baseUrl = API_BASES[0];
 
     if (mode === 'full') {
         const specCases = [
@@ -502,7 +656,7 @@ async function runModelsDiagnostic(targetArg = '') {
         const lines = [];
         for (const c of specCases) {
             try {
-                const ans = await requestSingleEndpoint(c.api, c.model, c.prompt, TEST_TIMEOUT_MS);
+                const ans = await requestSingleEndpoint(baseUrl, c.api, c.model, c.prompt, TEST_TIMEOUT_MS);
                 const tag = isBogusClockReply(ans) ? '🕒 CLOCK' : '✅ OK';
                 lines.push(`• \`${c.label}\`: ${tag} — ${ans.replace(/\s+/g, ' ').slice(0, 60)}`);
             } catch (e) {
@@ -524,11 +678,10 @@ async function runModelsDiagnostic(targetArg = '') {
     const probePrompt = 'Reply with only the word OK';
     const lines = [];
 
-    // Probe in small batches of 2 so Render free tier is not flooded
     for (let i = 0; i < targets.length; i += 2) {
         const batch = targets.slice(i, i + 2);
         const results = await Promise.allSettled(
-            batch.map((t) => requestSingleEndpoint(t.api, t.model, probePrompt, TEST_TIMEOUT_MS))
+            batch.map((t) => requestSingleEndpoint(baseUrl, t.api, t.model, probePrompt, TEST_TIMEOUT_MS))
         );
         for (let j = 0; j < batch.length; j++) {
             const t = batch[j];
@@ -576,7 +729,7 @@ function formatApiError(err) {
     return err?.message || 'Unexpected AI error.';
 }
 
-async function runPluginTurn(sock, msg, ctx, userPrompt, quotedText = '') {
+async function runPluginTurn(sock, msg, ctx, userPrompt, quotedText = '', forceProbe = false) {
     const from = ctx.from;
     const userKey = await resolveUserKey(sock, msg, ctx);
 
@@ -585,12 +738,10 @@ async function runPluginTurn(sock, msg, ctx, userPrompt, quotedText = '') {
     }
 
     activeUsers.add(userKey);
-    const fullPrompt = quotedText
-        ? `Existing/quoted code or context:\n"""\n${quotedText.slice(0, 1200)}\n"""\n\nTask:\n${userPrompt}`
-        : userPrompt;
 
     try {
         sock.sendPresenceUpdate('composing', from).catch(() => {});
+        const fullPrompt = await enrichPromptWithApiAndJson(userPrompt, quotedText, forceProbe);
         const history = getUserHistory(userKey);
         const { text: rawAnswer, source, tier } = await callWithFallback(history, fullPrompt);
         console.log(`[PLUGINAI] OK via ${source} (${tier})`);
@@ -652,11 +803,10 @@ function formatStatusCard(p, userCount) {
         `╰━━━━━━━━━━━━━━━━━━━━━━╯\n\n` +
         `*◈ ᴜꜱᴀɢᴇ:*\n` +
         `• \`${p}pluginai <idea>\` — Generate a NORA X MD plugin\n` +
+        `• \`${p}pluginai <api_url> [json]\` — Auto-build plugin from API/JSON\n` +
+        `• \`${p}pluginai fromapi <url> [cmd]\` — Live probe API & build plugin\n` +
         `• Swipe-reply to edit / add aliases / fix bugs\n` +
-        `• \`${p}pluginai models\` — List all 7 GPT4 versions + Gemini\n` +
-        `• \`${p}pluginai test\` — Check which API/model works live\n` +
-        `• \`${p}pluginai check\` — Syntax & casing check (reply to code)\n` +
-        `• \`${p}pluginai help\` — All commands\n\n` +
+        `• \`${p}pluginai models\` | \`test\` | \`check\` | \`help\`\n\n` +
         `_Install generated code in chat with leading \`>\`._`
     );
 }
@@ -718,6 +868,8 @@ module.exports = {
             return reply(
                 `╭━━〔 *🧩 ᴘʟᴜɢɪɴ ᴀɪ ʜᴇʟᴘ (ᴏᴡɴᴇʀ)* 〕━━╮\n` +
                 `• \`${p}pluginai <idea>\` — Create a Nora plugin\n` +
+                `• \`${p}pluginai <api_url> + json\` — Build from API & JSON\n` +
+                `• \`${p}pluginai fromapi <url> [cmd]\` — Live probe API & generate\n` +
                 `• \`pluginai <idea>\` — Same without prefix\n` +
                 `• Swipe-reply — Edit / refine last plugin\n` +
                 `• \`${p}pluginai models\` — All 7 GPT4 models + Gemini\n` +
@@ -733,6 +885,18 @@ module.exports = {
                 `╰━━━━━━━━━━━━━━━━━━━━━━╯\n\n` +
                 `_For normal chat, use \`${p}chatbot on\`._`
             );
+        }
+
+        if (first === 'fromapi' || first === 'buildapi') {
+            const rest = args.slice(1).join(' ').trim();
+            if (!rest && !quotedText) {
+                return reply(
+                    `⚠️ *Provide an API URL (and optional command name or JSON)!*\n` +
+                    `_Ex: \`${p}pluginai fromapi https://nora-api-3u2w.onrender.com/api/tod?type=truth truth\`_`
+                );
+            }
+            const prompt = `Build a complete, production-ready NORA X MD plugin using this API endpoint and its exact JSON response structure: ${rest}`;
+            return await runPluginTurn(sock, msg, ctx, prompt, quotedText, true);
         }
 
         if (first === 'models' || (first === 'model' && args.length === 1)) {
@@ -808,7 +972,8 @@ module.exports = {
         if (first === 'api' && args.length === 2 && (second === 'gpt4' || second === 'gemini')) {
             store.primaryApi = second;
             saveStore();
-            return reply(`✅ *Primary API:* *${second.toUpperCase()}* (Fallback: *${second === 'gpt4' ? `GPT4 v${store.model}` : 'GEMINI'}*)`.replace('GPT4 v' + store.model, second === 'gpt4' ? 'GEMINI' : `GPT4 v${store.model}`));
+            const fallbackLabel = second === 'gpt4' ? 'GEMINI' : `GPT4 v${store.model}`;
+            return reply(`✅ *Primary API:* *${second.toUpperCase()}* (Fallback: *${fallbackLabel}*)`);
         }
 
         if (first === 'model' && args.length === 2) {

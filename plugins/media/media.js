@@ -1,3 +1,4 @@
+// File: plugins/media/media.js
 const fs = require('fs-extra');
 const path = require('path');
 const os = require('os');
@@ -87,7 +88,7 @@ async function cleanup(...files) {
     }
 }
 
-// 🎵 Shared Audio Effect Processor (bass, slow, speed, reverb)
+// 🎵 Shared Audio Effect Processor (bass, slow, speed, reverb, wawe)
 async function processAudioEffect(sock, msg, { reply, prefix }, cmdName, filterStr, reactEmoji = '🎵') {
     const from = msg.key.remoteJid;
     const info = getMediaInfo(msg);
@@ -238,47 +239,14 @@ module.exports = [
     },
 
     // ==========================================
-    // 🌊 6. WAVE (Audio to Waveform Video)
+    // 🌊 6. WAWE (Aesthetic 8D Wave Audio Effect)
     // ==========================================
     {
-        command: 'wave',
-        aliases: ['waveform'],
+        command: 'wawe',
+        aliases: ['wave', '8d'],
         category: 'media',
-        async execute(sock, msg, args, { reply, prefix }) {
-            const from = msg.key.remoteJid;
-            const info = getMediaInfo(msg);
-            if (!info || (info.kind !== 'audio' && info.kind !== 'video')) {
-                return reply(`⚠️ *ʀᴇᴘʟʏ ᴛᴏ ᴀɴ ᴀᴜᴅɪᴏ ᴏʀ ᴠᴏɪᴄᴇ ɴᴏᴛᴇ ᴡɪᴛʜ ${prefix}wave*`);
-            }
-
-            await sock.sendMessage(from, { react: { text: '🌊', key: msg.key } });
-            let inputPath = null;
-            const outputPath = path.join(os.tmpdir(), `nova_wave_${Date.now()}.mp4`);
-
-            try {
-                inputPath = await downloadToTemp(info.mediaMsg, info.mediaType, info.ext);
-                await new Promise((resolve, reject) => {
-                    ffmpeg(inputPath)
-                        .complexFilter('[0:a]showwaves=s=640x360:mode=cline:colors=cyan|white:rate=25[v]')
-                        .outputOptions(['-map [v]', '-map 0:a', '-c:v libx264', '-preset ultrafast', '-pix_fmt yuv420p', '-c:a aac', '-b:a 128k', '-shortest'])
-                        .on('end', resolve)
-                        .on('error', reject)
-                        .save(outputPath);
-                });
-
-                await sock.sendMessage(from, {
-                    video: { url: outputPath },
-                    mimetype: 'video/mp4',
-                    caption: NORA_FOOTER
-                }, { quoted: msg });
-
-                await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-            } catch (err) {
-                await sock.sendMessage(from, { react: { text: '❌', key: msg.key } });
-                reply(`❌ *ꜰᴀɪʟᴇᴅ:* ${err.message}`);
-            } finally {
-                await cleanup(inputPath, outputPath);
-            }
+        async execute(sock, msg, args, ctx) {
+            await processAudioEffect(sock, msg, ctx, 'wawe', 'apulsator=hz=0.125,aecho=0.8:0.88:60:0.35', '🌊');
         }
     },
 
@@ -630,7 +598,6 @@ module.exports = [
 
             let vfFilter = '';
             if (dim.includes(':')) {
-                // Aspect ratio crop (e.g., 9:16, 16:9, 4:5, 1:1) without stretching
                 const [rw, rh] = dim.split(':').map(Number);
                 if (isNaN(rw) || isNaN(rh) || rw <= 0 || rh <= 0) return reply('⚠️ *ɪɴᴠᴀʟɪᴅ ᴀꜱᴘᴇᴄᴛ ʀᴀᴛɪᴏ!*');
                 vfFilter = `crop='if(gt(a,${rw}/${rh}),ih*${rw}/${rh},iw)':'if(gt(a,${rw}/${rh}),ih,iw*${rh}/${rw})',scale=trunc(iw/2)*2:trunc(ih/2)*2`;
@@ -700,7 +667,6 @@ module.exports = [
                         .outputOptions(['-c:v libx264', '-preset veryfast', '-pix_fmt yuv420p', '-c:a aac'])
                         .on('end', resolve)
                         .on('error', () => {
-                            // Fallback if video has no audio track
                             ffmpeg(inputPath)
                                 .videoFilters('setpts=2.0*PTS')
                                 .noAudio()
@@ -843,9 +809,7 @@ module.exports = [
                 await cleanup(inputPath, outputPath);
             }
         }
-    }
-
-    ,
+    },
 
     // ==========================================
     // 🎙️ 18. VNOTE (MP3 / Audio / Video / Document -> Voice Note via FFmpeg)

@@ -1,11 +1,30 @@
+// File: plugins/knowledge/knowledge.js
 const axios = require('axios');
 const { addXP, formatPlayerTag, formatXPBadge, cleanDigits } = require('../games/xpStore');
 
-const API_BASE = 'https://kiraxmd-api.onrender.com';
+const API_BASES = [
+    (process.env.NORA_API || 'https://nora-api-3u2w.onrender.com').replace(/\/+$/, ''),
+    (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '')
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
 const NORA_FOOTER = '\n\n_ᴘᴏᴡᴇʀᴇᴅ ʙʏ ɴᴏʀᴀ ᴀʀᴇɴᴀ_';
 const TIMEOUT_MS = 30 * 1000; // Silent 30s timeout
 
 const quizByMsgId = new Map();
+
+async function fetchApiJson(apiPath, timeout = 30000) {
+    let lastErr = null;
+    for (const base of API_BASES) {
+        try {
+            const { data } = await axios.get(`${base}${apiPath}`, { timeout });
+            if (data && data.status) return data;
+            throw new Error('empty');
+        } catch (err) {
+            lastErr = err;
+        }
+    }
+    throw lastErr || new Error('API request failed.');
+}
 
 function unwrapMsg(m) {
     if (!m) return null;
@@ -47,7 +66,7 @@ function matchesAnyId(replierIds = [], targetIds = []) {
 }
 
 async function fetchQuizQuestion() {
-    const { data } = await axios.get(`${API_BASE}/api/quiz`, { timeout: 30000 });
+    const data = await fetchApiJson('/api/quiz', 30000);
     const list = Array.isArray(data?.result) ? data.result : [];
     if (!data?.status || !list.length) throw new Error('Could not fetch quiz question.');
     const q = list[Math.floor(Math.random() * list.length)];
@@ -342,7 +361,7 @@ module.exports = [
             await sock.sendMessage(from, { react: { text: '📜', key: msg.key } });
 
             try {
-                const { data } = await axios.get(`${API_BASE}/api/thisday`, { timeout: 30000 });
+                const data = await fetchApiJson('/api/thisday', 30000);
                 if (!data?.status || !data?.result) throw new Error('Could not fetch history data.');
 
                 const r = data.result;
@@ -389,7 +408,7 @@ module.exports = [
 
             await sock.sendMessage(from, { react: { text: '📚', key: msg.key } });
             try {
-                const { data } = await axios.get(`${API_BASE}/api/wikisum?q=${encodeURIComponent(query)}`, { timeout: 30000 });
+                const data = await fetchApiJson(`/api/wikisum?q=${encodeURIComponent(query)}`, 30000);
                 if (!data?.status || !data?.result) throw new Error('Wikipedia summary not found.');
 
                 const r = data.result;

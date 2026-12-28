@@ -1,3 +1,4 @@
+// File: plugins/group/mention.js
 const axios = require('axios');
 const https = require('https');
 const fs = require('fs-extra');
@@ -32,8 +33,16 @@ try {
     if (staticPath) FFMPEG_BIN = staticPath;
 } catch {}
 
-const API_BASE = (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '');
-const UPLOAD_API_URL = (process.env.UPLOAD_RELAY_URL || `${API_BASE}/api/upload`).trim();
+const API_BASES = [
+    (process.env.NORA_API || 'https://nora-api-3u2w.onrender.com').replace(/\/+$/, ''),
+    (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '')
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
+const UPLOAD_API_URLS = [
+    ...(process.env.UPLOAD_RELAY_URL ? [process.env.UPLOAD_RELAY_URL.trim().replace(/\/+$/, '')] : []),
+    ...API_BASES.map((b) => `${b}/api/upload`)
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
 const IMGBB_KEY = (process.env.IMGBB_API_KEY || '').trim();
 const DEFAULT_THUMB_URL = 'https://files.catbox.moe/6vit0z.png';
 const DEFAULT_SOURCE_URL = 'https://whatsapp.com/channel/0029Vb9YZFR4IBh98euQMO1E';
@@ -42,7 +51,7 @@ const TMP_FALLBACK_DIR = path.join(__dirname, '../../temp');
 
 const ipv4Agent = new https.Agent({ family: 4, keepAlive: false });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-let relayUnavailableUntil = 0;
+const relayUnavailableUntil = new Map();
 
 // Safe download limits for 256 MiB RAM containers
 const MAX_AUDIO_DL_BYTES = 20 * 1024 * 1024;
@@ -566,7 +575,6 @@ function isMp4CompatibleContainer(buf) {
     if (!buf || buf.length < 12) return false;
     if (buf.subarray(4, 8).toString('latin1') !== 'ftyp') return false;
     const brand = buf.subarray(8, 12).toString('latin1');
-    // QuickTime .mov ('qt  ') and audio-only brands should be remuxed/converted
     if (brand === 'qt  ' || /^M4A |^M4B |^F4A /i.test(brand)) return false;
     return true;
 }
@@ -599,9 +607,9 @@ function detectKindByMagic(buf) {
     const ascii4 = buf.subarray(0, 4).toString('latin1');
     if (ascii4 === 'OggS' || ascii4 === 'fLaC' || ascii4 === 'MThd') return 'audio';
     if (buf.subarray(0, 5).toString('latin1') === '#!AMR') return 'audio';
-    if (buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) return 'audio'; // ID3 (MP3/MPEG audio)
+    if (buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) return 'audio';
 
-    // MPEG-PS / MPEG-TS containers (probe via ffmpeg to know video vs audio-only)
+    // MPEG-PS / MPEG-TS containers
     if (buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && (buf[3] === 0xba || buf[3] === 0xb3)) {
         return 'mpeg_container';
     }
@@ -609,14 +617,14 @@ function detectKindByMagic(buf) {
         return 'mpeg_container';
     }
 
-    // Raw MPEG audio frame header (MP3/MP2/MP1 - Catbox often labels these .mpeg!)
+    // Raw MPEG audio frame header
     if (
         buf[0] === 0xff &&
         (buf[1] & 0xe0) === 0xe0 &&
-        (buf[1] & 0x18) !== 0x08 && // version != reserved
-        (buf[1] & 0x06) !== 0x00 && // layer != reserved
-        (buf[2] & 0xf0) !== 0xf0 && // bitrate != invalid
-        (buf[2] & 0x0c) !== 0x0c    // samplerate != reserved
+        (buf[1] & 0x18) !== 0x08 &&
+        (buf[1] & 0x06) !== 0x00 &&
+        (buf[2] & 0xf0) !== 0xf0 &&
+        (buf[2] & 0x0c) !== 0x0c
     ) {
         return 'audio';
     }
@@ -715,7 +723,6 @@ async function runFfmpegProbeFile(filePath) {
         );
         return parseMediaInfoFromStderr(stderr);
     } catch (err) {
-        // ffmpeg -i without output always exits non-zero; stderr contains stream info
         return parseMediaInfoFromStderr(err?.stderr || '');
     }
 }
@@ -730,12 +737,10 @@ async function probeMediaBuffer(buf, contentType = '', url = '', hintType = '') 
         return { kind: hintType === 'sticker' || STICKER_EXT_RE.test(url) ? 'sticker' : 'image', info: null };
     }
 
-    // Fast path for unambiguous pure-audio magic
     if (magic === 'audio' && !VIDEO_EXT_RE.test(url)) {
         return { kind: 'audio', info: null };
     }
 
-    // Probe container accurately with ffmpeg for mpeg/mp4/webm/mkv/unknown
     let info = null;
     if (buf && buf.length >= 128) {
         const tmpDir = await getSafeTmpDir();
@@ -760,7 +765,6 @@ async function probeMediaBuffer(buf, contentType = '', url = '', hintType = '') 
         return { kind: 'audio', info };
     }
 
-    // Fallback hints if ffmpeg couldn't determine from partial chunk
     if (magic === 'mp4_family' || magic === 'video') return { kind: 'video', info };
     if (AUDIO_EXT_RE.test(url) || ct.startsWith('audio/')) return { kind: 'audio', info };
     if (VIDEO_EXT_RE.test(url) || (ct.startsWith('video/') && !/mpeg|mpg/i.test(ct))) return { kind: 'video', info };
@@ -806,7 +810,6 @@ function buildWaveform64(pcmBuf, totalSamples) {
     return bytes;
 }
 
-// Convert any audio (including .mpeg, .mpga, .mp2, .wav, .m4a, .flac, etc.) to OGG Opus PTT + 64-bar waveform
 async function analyzeAudioAndConvert(inputBuffer, withWave = true) {
     const tmpDir = await getSafeTmpDir();
     const id = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
@@ -842,7 +845,6 @@ async function analyzeAudioAndConvert(inputBuffer, withWave = true) {
 
         if (withWave) {
             try {
-                // Lightweight 1kHz mono PCM keeps RAM usage tiny (~120 KB per minute)
                 const { stdout: pcmBuf } = await execFileAsync(
                     FFMPEG_BIN,
                     [
@@ -882,7 +884,6 @@ async function analyzeAudioAndConvert(inputBuffer, withWave = true) {
     }
 }
 
-// Convert any audio (including .mpeg, .mpg, .mpga, .mp2, .wav, .m4a, etc.) to clean standard MP3
 async function convertAudioToMp3(inputBuffer) {
     const tmpDir = await getSafeTmpDir();
     const id = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
@@ -936,13 +937,11 @@ async function convertVideoToMp4(inputBuffer, knownInfo = null) {
         const isAacOrSilent = !info.hasAudio || info.audioCodec === 'aac';
         const isYuv420 = /(yuv420p|yuvj420p)/i.test(info.videoLine || '');
 
-        // Fast path: already WhatsApp-ready MP4 (H.264 + AAC/silent)
         if (isCleanMp4 && isH264 && isAacOrSilent) {
             dlog('FFMPEG_VID', `already clean H.264 MP4 (${inputBuffer.length}B)`);
             return { buffer: inputBuffer, seconds: info.seconds || 0 };
         }
 
-        // Fast remux path: H.264 inside MKV/MOV/AVI/TS/FLV/MPEG -> copy video stream to MP4 (tiny RAM)
         if (isH264 && isYuv420) {
             try {
                 dlog('FFMPEG_VID', `remux H.264 -> MP4 (audio=${info.audioCodec || 'none'})`);
@@ -975,7 +974,6 @@ async function convertVideoToMp4(inputBuffer, knownInfo = null) {
             }
         }
 
-        // Full low-RAM transcode path for VP8/VP9/HEVC/MPEG-2/XviD/WMV/etc.
         dlog('FFMPEG_VID', `transcode ${info.videoCodec || 'unknown'} -> H.264 MP4`);
         await execFileAsync(
             FFMPEG_BIN,
@@ -1032,7 +1030,6 @@ async function convertImageToJpeg(inputBuffer) {
     }
 }
 
-// Resize any image to a tiny 160x160 square JPEG (~6-12 KB) to save RAM & render cleanly
 async function resizeThumbToJpeg(inputBuffer) {
     const tmpDir = await getSafeTmpDir();
     const id = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
@@ -1115,7 +1112,6 @@ function getCardBodyText() {
     return `👤 Contact: ${card.name || 'NORA X MD'}`;
 }
 
-// Build quoted Business/Status card or adReply contextInfo
 async function buildCardDecoration(sock, realQuotedMsg) {
     const card = mentionCfg.card;
     if (!card.enabled || card.style === 'off') {
@@ -1196,7 +1192,6 @@ async function buildCardDecoration(sock, realQuotedMsg) {
         };
     }
 
-    // Default: 'status' -> WhatsApp Business ✓ • Status + Contact text + right square thumbnail
     return {
         quoted: {
             key: {
@@ -1250,7 +1245,6 @@ async function sendAudioFromBuffer(sock, from, rawBuf, quotedMsg) {
         };
     } catch (opusErr) {
         derr('FFMPEG_OPUS', opusErr);
-        // Convert .mpeg / any audio cleanly to real MP3 instead of sending raw incompatible bytes
         const mp3 = await convertAudioToMp3(rawBuf);
         content = {
             audio: mp3.buffer,
@@ -1379,7 +1373,6 @@ async function sendChosenItem(sock, from, chosen, quotedMsg) {
                 return await sendImageFromBuffer(sock, from, rawBuf, chosen.caption, quotedMsg);
             }
 
-            // Unknown fallback follows saved type
             if (chosen.type === 'audio') {
                 return await sendAudioFromBuffer(sock, from, rawBuf, quotedMsg);
             }
@@ -1394,7 +1387,6 @@ async function sendChosenItem(sock, from, chosen, quotedMsg) {
             derr('MEDIA_DL', dlErr);
             if (/HTML webpage/i.test(dlErr.message)) throw dlErr;
 
-            // Fallback to direct URL if download failed transiently
             if (chosen.type === 'audio') {
                 return await sendWithCardFallback(
                     sock,
@@ -1450,83 +1442,85 @@ function parseRenderUploadResponse(data) {
     throw new Error(data?.error || 'No URL in Render upload response');
 }
 
-// Primary: Render /api/upload in Raw Binary mode (fallback to Base64 JSON on 400/415)
+// Primary: Nora API -> Secondary: Kira API (/api/upload Raw Binary, fallback to Base64 JSON on 400/415)
 async function uploadToRenderRelay(buffer, fileName, mimeType = 'application/octet-stream') {
-    if (!UPLOAD_API_URL || Date.now() < relayUnavailableUntil) return null;
-
     const cleanMime = String(mimeType || 'application/octet-stream').split(';')[0].trim().toLowerCase() || 'application/octet-stream';
     const safeName = path.basename(String(fileName || `mention_${Date.now()}.bin`)).replace(/["\r\n]/g, '_').trim();
-    const rawEndpoint = `${UPLOAD_API_URL}?filename=${encodeURIComponent(safeName)}`;
 
-    for (let attempt = 1; attempt <= 2; attempt++) {
-        try {
-            dlog('UPLOAD', `try Render /api/upload (${safeName}, ${buffer.length}B) #${attempt}`);
-            const { data } = await axios.post(rawEndpoint, buffer, {
-                timeout: 35000,
-                maxBodyLength: 35 * 1024 * 1024,
-                maxContentLength: 5 * 1024 * 1024,
-                httpsAgent: ipv4Agent,
-                transformRequest: [(d) => d],
-                headers: {
-                    'Content-Type': cleanMime,
-                    'Content-Length': buffer.length,
-                    'User-Agent': 'Mozilla/5.0'
-                }
-            });
-            return parseRenderUploadResponse(data);
-        } catch (err) {
-            const status = err?.response?.status;
-            derr(`UPLOAD_RENDER#${attempt}`, err);
+    for (const uploadUrl of UPLOAD_API_URLS) {
+        if (!uploadUrl || Date.now() < (relayUnavailableUntil.get(uploadUrl) || 0)) continue;
+        const rawEndpoint = `${uploadUrl}?filename=${encodeURIComponent(safeName)}`;
 
-            if (status === 404 || status === 405) {
-                relayUnavailableUntil = Date.now() + 10 * 60 * 1000;
-                return null;
-            }
-            if (status === 413) {
-                return null;
-            }
-            if (status === 400 || status === 415) {
-                try {
-                    const { data } = await axios.post(
-                        UPLOAD_API_URL,
-                        {
-                            base64: buffer.toString('base64'),
-                            filename: safeName,
-                            mime: cleanMime
-                        },
-                        {
-                            timeout: 35000,
-                            maxBodyLength: 35 * 1024 * 1024,
-                            maxContentLength: 5 * 1024 * 1024,
-                            httpsAgent: ipv4Agent,
-                            headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0' }
-                        }
-                    );
-                    return parseRenderUploadResponse(data);
-                } catch (err2) {
-                    derr('UPLOAD_RENDER_JSON', err2);
-                    return null;
+        for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+                dlog('UPLOAD', `try ${uploadUrl} (${safeName}, ${buffer.length}B) #${attempt}`);
+                const { data } = await axios.post(rawEndpoint, buffer, {
+                    timeout: 35000,
+                    maxBodyLength: 35 * 1024 * 1024,
+                    maxContentLength: 5 * 1024 * 1024,
+                    httpsAgent: ipv4Agent,
+                    transformRequest: [(d) => d],
+                    headers: {
+                        'Content-Type': cleanMime,
+                        'Content-Length': buffer.length,
+                        'User-Agent': 'Mozilla/5.0'
+                    }
+                });
+                return parseRenderUploadResponse(data);
+            } catch (err) {
+                const status = err?.response?.status;
+                derr(`UPLOAD_RENDER#${attempt}`, err);
+
+                if (status === 404 || status === 405) {
+                    relayUnavailableUntil.set(uploadUrl, Date.now() + 10 * 60 * 1000);
+                    break;
                 }
+                if (status === 413) {
+                    break;
+                }
+                if (status === 400 || status === 415) {
+                    try {
+                        const { data } = await axios.post(
+                            uploadUrl,
+                            {
+                                base64: buffer.toString('base64'),
+                                filename: safeName,
+                                mime: cleanMime
+                            },
+                            {
+                                timeout: 35000,
+                                maxBodyLength: 35 * 1024 * 1024,
+                                maxContentLength: 5 * 1024 * 1024,
+                                httpsAgent: ipv4Agent,
+                                headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0' }
+                            }
+                        );
+                        return parseRenderUploadResponse(data);
+                    } catch (err2) {
+                        derr('UPLOAD_RENDER_JSON', err2);
+                        break;
+                    }
+                }
+                const retryable = !status || status === 502 || status === 503 || status === 504;
+                if (attempt === 1 && retryable) {
+                    await sleep(1500);
+                    continue;
+                }
+                break;
             }
-            const retryable = !status || status === 502 || status === 503 || status === 504;
-            if (attempt === 1 && retryable) {
-                await sleep(1500);
-                continue;
-            }
-            return null;
         }
     }
 
     return null;
 }
 
-// 6-Tier Uploader: Render /api/upload -> Catbox -> Uguu -> Tmpfiles -> Litterbox -> ImgBB
+// 6-Tier Uploader: Nora/Kira /api/upload -> Catbox -> Uguu -> Tmpfiles -> Litterbox -> ImgBB
 async function uploadMediaBuffer(buffer, fileName, mime) {
     const blob = new Blob([buffer], { type: mime || 'application/octet-stream' });
     const isImage = /\.(jpe?g|png|webp|gif|bmp)$/i.test(fileName);
     const errors = [];
 
-    // 1. Render /api/upload Relay (Catbox -> Uguu)
+    // 1. Render /api/upload Relay (Nora -> Kira)
     const relayRes = await uploadToRenderRelay(buffer, fileName, mime);
     if (relayRes?.url) {
         dlog('UPLOAD', `Render relay OK -> ${relayRes.url}`);
@@ -1659,7 +1653,6 @@ async function detectItemFromUrl(rawUrl, extraCap = '') {
     const cleanUrl = normalizeMediaUrl(rawUrl);
     if (!cleanUrl) return null;
 
-    // Unambiguous extensions (fast path)
     if (AUDIO_EXT_RE.test(cleanUrl)) {
         return { type: 'audio', url: cleanUrl, label: 'Audio URL' };
     }
@@ -1673,7 +1666,6 @@ async function detectItemFromUrl(rawUrl, extraCap = '') {
         return { type: 'image', url: cleanUrl, caption: extraCap, label: 'Image URL' };
     }
 
-    // Ambiguous (.mpeg, .mpg, .webm, .3gp) or extensionless URLs -> HEAD + partial magic/ffmpeg probe
     let headCt = '';
     try {
         const head = await axios.head(cleanUrl, {
@@ -1722,7 +1714,6 @@ async function detectItemFromUrl(rawUrl, extraCap = '') {
         derr('URL_PROBE', err);
     }
 
-    // Fallback hints if remote server blocked partial probe
     if (headCt.includes('audio/') || AMBIGUOUS_EXT_RE.test(cleanUrl)) {
         return { type: 'audio', url: cleanUrl, label: 'Audio URL' };
     }
@@ -2013,7 +2004,6 @@ async function handleSettings(sock, msg, settingKey, rawVal, quoted, { reply, pr
         return reply('✅ *ᴄᴀʀᴅ, ᴡᴀᴠᴇꜰᴏʀᴍ & ᴠɪᴅᴇᴏ ᴘᴛᴠ ʀᴇꜱᴇᴛ ᴛᴏ ᴅᴇꜰᴀᴜʟᴛ!*');
     }
 
-    // Nested `.mentionset card <subkey> <value>` forwarding
     if (key === 'card') {
         const parts = val.split(/\s+/).filter(Boolean);
         const first = (parts[0] || '').toLowerCase();
@@ -2251,12 +2241,10 @@ async function handleMentionCommand(sock, msg, args, ctx, isMentionSetAlias = fa
     const root = unwrapMsg(msg.message);
     const quoted = unwrapMsg(extractContextInfo(root)?.quotedMessage);
 
-    // Direct setting subcommands on `.mentionset <setting> ...` or `.mention <setting> ...`
     if (SETTING_KEYS.has(sub)) {
         return handleSettings(sock, msg, sub, args.slice(1).join(' '), quoted, ctx);
     }
 
-    // `.mention set <setting> ...` (e.g. `.mention set help`, `.mention set ptv on`, `.mention set name NORA X MD`)
     if (sub === 'set' && args[1]) {
         const nextKey = args[1].toLowerCase();
         const isStandaloneSetting = STANDALONE_SETTING_KEYS.has(nextKey);
@@ -2344,7 +2332,6 @@ async function handleMentionCommand(sock, msg, args, ctx, isMentionSetAlias = fa
     if (sub === 'set') {
         const restText = (isMentionSetAlias && rawSub !== 'set' ? args : args.slice(1)).join(' ').trim();
 
-        // Compact menu when `.mention set` or `.mentionset` is called with no input
         if (!restText && !quoted) {
             return reply(formatCompactMenu(p));
         }
@@ -2417,7 +2404,6 @@ async function handleMentionCommand(sock, msg, args, ctx, isMentionSetAlias = fa
         return reply('🗑️ *ᴀʟʟ ᴍᴇɴᴛɪᴏɴ ʀᴇᴘʟɪᴇꜱ ᴄʟᴇᴀʀᴇᴅ & ᴅɪꜱᴀʙʟᴇᴅ!*');
     }
 
-    // Fallback: if called as `.mentionset <url1, url2>` or replying to media, replace items
     if (isMentionSetAlias) {
         return handleMentionCommand(sock, msg, ['set', ...args], ctx, false);
     }

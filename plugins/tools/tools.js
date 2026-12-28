@@ -1,3 +1,4 @@
+// File: plugins/tools/tools.js
 const axios = require('axios');
 const https = require('https');
 const fs = require('fs-extra');
@@ -14,8 +15,16 @@ try {
     if (staticPath) FFMPEG_BIN = staticPath;
 } catch {}
 
-const API_BASE = (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '');
-const UPLOAD_API_URL = (process.env.UPLOAD_RELAY_URL || `${API_BASE}/api/upload`).trim();
+const API_BASES = [
+    (process.env.NORA_API || 'https://nora-api-3u2w.onrender.com').replace(/\/+$/, ''),
+    (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '')
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
+const UPLOAD_API_URLS = [
+    ...(process.env.UPLOAD_RELAY_URL ? [process.env.UPLOAD_RELAY_URL.trim().replace(/\/+$/, '')] : []),
+    ...API_BASES.map((b) => `${b}/api/upload`)
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
 const IMGBB_KEY = (process.env.IMGBB_API_KEY || '').trim();
 const NORA_FOOTER = '_ᴘᴏᴡᴇʀᴇᴅ ʙʏ ɴᴏʀᴀ_';
 const CALM_ERROR = '⚠️ Something went wrong. Please try again in a moment.';
@@ -26,7 +35,7 @@ const MAX_FIND_RAW_BYTES = 25 * 1024 * 1024; // 25 MB raw clip before ffmpeg tri
 // Force IPv4 to avoid broken IPv6 routing inside Docker/Spaceify containers
 const ipv4Agent = new https.Agent({ family: 4, keepAlive: false });
 
-let relayUnavailableUntil = 0;
+const relayUnavailableUntil = new Map();
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -64,21 +73,25 @@ async function sendCalmError(sock, from, msg, err = null, label = 'TOOLS', usedH
     } catch {}
 }
 
-async function fetchWithRetry(url, retries = 3, timeout = 30000) {
-    for (let i = 1; i <= retries; i++) {
-        try {
-            const { data } = await axios.get(url, { timeout, httpsAgent: ipv4Agent });
-            if (data && data.status && (data.result || data.styles)) {
-                return data;
+async function fetchWithRetry(apiPath, retries = 2, timeout = 30000) {
+    let lastErr = null;
+    for (const base of API_BASES) {
+        for (let i = 1; i <= retries; i++) {
+            try {
+                const { data } = await axios.get(`${base}${apiPath}`, { timeout, httpsAgent: ipv4Agent });
+                if (data && data.status && (data.result || data.styles)) {
+                    return data;
+                }
+                throw new Error(data?.error || 'invalid');
+            } catch (err) {
+                lastErr = err;
+                const status = err?.response?.status;
+                if (status && status >= 400 && status < 500 && status !== 429) break;
+                if (i < retries) await sleep(1200);
             }
-            throw new Error(data?.error || 'invalid');
-        } catch (err) {
-            const status = err?.response?.status;
-            if (status && status >= 400 && status < 500 && status !== 429) throw err;
-            if (i === retries) throw err;
-            await sleep(1200);
         }
     }
+    throw lastErr || new Error('all_apis_failed');
 }
 
 function unwrapAll(m) {
@@ -334,71 +347,77 @@ async function compressImageBuffer(inputBuffer, maxWidth = 1280, quality = 6) {
 }
 
 async function postRawToRenderRelay(payloadBuf, safeName, mimeType, label = 'orig') {
-    if (!UPLOAD_API_URL || Date.now() < relayUnavailableUntil) return { uploaded: null, status: 0 };
+    let lastStatus = 0;
 
-    const rawEndpoint = `${UPLOAD_API_URL}?filename=${encodeURIComponent(safeName)}`;
-    for (let attempt = 1; attempt <= 2; attempt++) {
-        try {
-            const { data } = await axios.post(rawEndpoint, payloadBuf, {
-                timeout: 35000,
-                maxBodyLength: 22 * 1024 * 1024,
-                maxContentLength: 5 * 1024 * 1024,
-                httpsAgent: ipv4Agent,
-                transformRequest: [(d) => d],
-                headers: {
-                    'Content-Type': mimeType,
-                    'Content-Length': payloadBuf.length,
-                    'User-Agent': 'Mozilla/5.0'
-                }
-            });
-            return { uploaded: parseRenderUploadResponse(data), status: 200 };
-        } catch (err) {
-            const status = err?.response?.status || 0;
-            logUploadFail(`RenderRaw(${label})#${attempt}`, err);
+    for (const uploadUrl of UPLOAD_API_URLS) {
+        if (!uploadUrl || Date.now() < (relayUnavailableUntil.get(uploadUrl) || 0)) continue;
+        const rawEndpoint = `${uploadUrl}?filename=${encodeURIComponent(safeName)}`;
 
-            if (status === 404 || status === 405) {
-                relayUnavailableUntil = Date.now() + 10 * 60 * 1000;
-                return { uploaded: null, status };
-            }
-            if (status === 413) {
-                return { uploaded: null, status: 413 };
-            }
-            if (status === 400 || status === 415) {
-                // Fallback to JSON base64 mode only if raw binary wasn't accepted
-                try {
-                    const { data } = await axios.post(
-                        UPLOAD_API_URL,
-                        {
-                            base64: payloadBuf.toString('base64'),
-                            filename: safeName,
-                            mime: mimeType
-                        },
-                        {
-                            timeout: 35000,
-                            maxBodyLength: 22 * 1024 * 1024,
-                            maxContentLength: 5 * 1024 * 1024,
-                            httpsAgent: ipv4Agent,
-                            headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0' }
-                        }
-                    );
-                    return { uploaded: parseRenderUploadResponse(data), status: 200 };
-                } catch (err2) {
-                    logUploadFail(`RenderJSON(${label})`, err2);
-                    return { uploaded: null, status: err2?.response?.status || 0 };
+        for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+                const { data } = await axios.post(rawEndpoint, payloadBuf, {
+                    timeout: 35000,
+                    maxBodyLength: 22 * 1024 * 1024,
+                    maxContentLength: 5 * 1024 * 1024,
+                    httpsAgent: ipv4Agent,
+                    transformRequest: [(d) => d],
+                    headers: {
+                        'Content-Type': mimeType,
+                        'Content-Length': payloadBuf.length,
+                        'User-Agent': 'Mozilla/5.0'
+                    }
+                });
+                return { uploaded: parseRenderUploadResponse(data), status: 200 };
+            } catch (err) {
+                const status = err?.response?.status || 0;
+                lastStatus = status;
+                logUploadFail(`RenderRaw(${label})#${attempt}`, err);
+
+                if (status === 404 || status === 405) {
+                    relayUnavailableUntil.set(uploadUrl, Date.now() + 10 * 60 * 1000);
+                    break;
                 }
+                if (status === 413) {
+                    return { uploaded: null, status: 413 };
+                }
+                if (status === 400 || status === 415) {
+                    try {
+                        const { data } = await axios.post(
+                            uploadUrl,
+                            {
+                                base64: payloadBuf.toString('base64'),
+                                filename: safeName,
+                                mime: mimeType
+                            },
+                            {
+                                timeout: 35000,
+                                maxBodyLength: 22 * 1024 * 1024,
+                                maxContentLength: 5 * 1024 * 1024,
+                                httpsAgent: ipv4Agent,
+                                headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0' }
+                            }
+                        );
+                        return { uploaded: parseRenderUploadResponse(data), status: 200 };
+                    } catch (err2) {
+                        logUploadFail(`RenderJSON(${label})`, err2);
+                        if (err2?.response?.status === 413) return { uploaded: null, status: 413 };
+                        break;
+                    }
+                }
+                const retryable = !status || status === 502 || status === 503 || status === 504;
+                if (attempt === 1 && retryable) {
+                    await sleep(1500);
+                    continue;
+                }
+                break;
             }
-            const retryable = !status || status === 502 || status === 503 || status === 504;
-            if (attempt === 1 && retryable) {
-                await sleep(1500);
-                continue;
-            }
-            return { uploaded: null, status };
         }
     }
-    return { uploaded: null, status: 0 };
+
+    return { uploaded: null, status: lastStatus };
 }
 
-// Primary: Render /api/upload in Raw Binary mode (bypasses express.json 100kb limit!)
+// Primary: Nora/Kira /api/upload in Raw Binary mode (bypasses express.json 100kb limit!)
 // Fallback: Direct IPv4 Catbox -> Uguu -> Tmpfiles -> Litterbox -> ImgBB
 async function uploadMediaUrl(filePath, fileName) {
     const stat = await fs.stat(filePath);
@@ -411,7 +430,7 @@ async function uploadMediaUrl(filePath, fileName) {
     const isImage = /\.(jpe?g|png|webp|gif|bmp)$/i.test(safeName);
     const fileBuf = await fs.readFile(filePath);
 
-    // 1. Primary: Render Upload API (Raw Binary -> optional image 413 compression)
+    // 1. Primary: Render Upload API (Nora -> Kira, optional image 413 compression)
     let relayRes = await postRawToRenderRelay(fileBuf, safeName, mimeType, 'orig');
     if (relayRes.uploaded) return relayRes.uploaded;
 
@@ -701,7 +720,7 @@ module.exports = [
                         usedHost = uploaded.host;
                     }
 
-                    const data = await fetchWithRetry(`${API_BASE}/api/qr?action=generate&url=${encodeURIComponent(scanUrl)}`, 3);
+                    const data = await fetchWithRetry(`/api/qr?action=generate&url=${encodeURIComponent(scanUrl)}`, 2);
                     if (!data.result?.text) throw new Error('empty');
 
                     await sock.sendMessage(from, {
@@ -712,7 +731,7 @@ module.exports = [
                     return;
                 }
 
-                const data = await fetchWithRetry(`${API_BASE}/api/qr?action=generate&text=${encodeURIComponent(query)}`, 3);
+                const data = await fetchWithRetry(`/api/qr?action=generate&text=${encodeURIComponent(query)}`, 2);
 
                 let imgPayload;
                 if (data.result?.base64) {
@@ -764,7 +783,7 @@ module.exports = [
             await sock.sendMessage(from, { react: { text: '🔗', key: msg.key } });
 
             try {
-                const data = await fetchWithRetry(`${API_BASE}/api/tinyurl?url=${encodeURIComponent(url)}`, 3);
+                const data = await fetchWithRetry(`/api/tinyurl?url=${encodeURIComponent(url)}`, 2);
 
                 await sock.sendMessage(from, {
                     text: `*🔗 ᴛɪɴʏᴜʀʟ ꜱʜᴏʀᴛᴇɴᴇʀ*\n\n*ꜱʜᴏʀᴛ ᴜʀʟ:* ${data.result.short_url}\n*ᴏʀɪɡɪɴᴀʟ:* ${data.result.original_url}\n\n${NORA_FOOTER}`
@@ -819,8 +838,8 @@ module.exports = [
 
             try {
                 const data = await fetchWithRetry(
-                    `${API_BASE}/api/translate?text=${encodeURIComponent(textToTranslate)}&to=${encodeURIComponent(targetCode)}`,
-                    3
+                    `/api/translate?text=${encodeURIComponent(textToTranslate)}&to=${encodeURIComponent(targetCode)}`,
+                    2
                 );
                 const res = data.result;
 
@@ -837,7 +856,7 @@ module.exports = [
         }
     },
 
-    // ☁️ 5. URL (Uses Render /api/upload in Raw Binary mode first)
+    // ☁️ 5. URL (Uses Nora/Kira /api/upload in Raw Binary mode first)
     {
         command: 'url',
         aliases: ['tourl', 'upload'],
@@ -935,7 +954,7 @@ module.exports = [
             await sock.sendMessage(from, { react: { text: '📸', key: msg.key } });
 
             try {
-                const data = await fetchWithRetry(`${API_BASE}/api/fullss?url=${encodeURIComponent(url)}`, 3, 45000);
+                const data = await fetchWithRetry(`/api/fullss?url=${encodeURIComponent(url)}`, 2, 45000);
 
                 await sock.sendMessage(from, {
                     image: { url: data.result.image_url },
@@ -959,7 +978,7 @@ module.exports = [
             await sock.sendMessage(from, { react: { text: '📜', key: msg.key } });
 
             try {
-                const data = await fetchWithRetry(`${API_BASE}/api/latin`, 3);
+                const data = await fetchWithRetry('/api/latin', 2);
                 const r = data.result;
                 await sock.sendMessage(from, {
                     text:
@@ -991,7 +1010,7 @@ module.exports = [
             await sock.sendMessage(from, { react: { text: '📦', key: msg.key } });
 
             try {
-                const data = await fetchWithRetry(`${API_BASE}/api/apk?q=${encodeURIComponent(query)}`, 3, 45000);
+                const data = await fetchWithRetry(`/api/apk?q=${encodeURIComponent(query)}`, 2, 45000);
                 const r = data.result;
                 if (!r?.download_link) throw new Error('empty');
 
@@ -1035,7 +1054,7 @@ module.exports = [
             await sock.sendMessage(from, { react: { text: '🎵', key: msg.key } });
 
             try {
-                const data = await fetchWithRetry(`${API_BASE}/api/lyrics?q=${encodeURIComponent(query)}`, 3);
+                const data = await fetchWithRetry(`/api/lyrics?q=${encodeURIComponent(query)}`, 2);
                 const res = data.result;
                 if (!res?.lyrics) throw new Error('empty');
 
@@ -1127,7 +1146,7 @@ module.exports = [
                     usedHost = uploaded.host;
                 }
 
-                const data = await fetchWithRetry(`${API_BASE}/api/shazam?url=${encodeURIComponent(targetAudioUrl)}`, 3, 45000);
+                const data = await fetchWithRetry(`/api/shazam?url=${encodeURIComponent(targetAudioUrl)}`, 2, 45000);
                 const r = data.result;
                 if (!r?.title) throw new Error('empty');
 
@@ -1211,8 +1230,8 @@ module.exports = [
 
             try {
                 const data = await fetchWithRetry(
-                    `${API_BASE}/api/ringtone?text=${encodeURIComponent(query)}&limit=15`,
-                    3
+                    `/api/ringtone?text=${encodeURIComponent(query)}&limit=15`,
+                    2
                 );
                 const items = Array.isArray(data.result) ? data.result.filter((r) => r?.audio) : [];
                 if (!items.length) throw new Error('empty');
@@ -1281,8 +1300,8 @@ module.exports = [
 
             try {
                 const data = await fetchWithRetry(
-                    `${API_BASE}/api/fancytext?text=${encodeURIComponent(text)}`,
-                    3
+                    `/api/fancytext?text=${encodeURIComponent(text)}`,
+                    2
                 );
                 const styles = Array.isArray(data.styles) ? data.styles.filter((s) => s?.styled_text) : [];
                 if (!styles.length) throw new Error('empty');

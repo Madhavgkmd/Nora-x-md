@@ -1,9 +1,14 @@
+// File: plugins/random/random.js
 const axios = require('axios');
 
-const API_BASE = (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '');
+const API_BASES = [
+    (process.env.NORA_API || 'https://nora-api-3u2w.onrender.com').replace(/\/+$/, ''),
+    (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '')
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
 const CALM_ERROR = '⚠️ Something went wrong. Please try again in a moment.';
 const NORA_FOOTER = '\n\n_ᴘᴏᴡᴇʀᴇᴅ ʙʏ ɴᴏʀᴀ x ᴍᴅ_';
-const MAX_RETRIES = 3;
+const MAX_RETRIES = 2;
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -21,24 +26,29 @@ async function sendCalmError(sock, from, msg) {
 }
 
 async function fetchRandomImage(type) {
-    const url = `${API_BASE}/api/randompic?type=${encodeURIComponent(type)}`;
-    for (let i = 1; i <= MAX_RETRIES; i++) {
-        try {
-            const res = await axios.get(url, {
-                responseType: 'arraybuffer',
-                timeout: 30000,
-                headers: { 'User-Agent': 'Mozilla/5.0' }
-            });
-            const ctype = String(res.headers['content-type'] || '');
-            if (res.status === 200 && res.data && ctype.startsWith('image/')) {
-                return Buffer.from(res.data);
+    let lastErr = null;
+    const apiPath = `/api/randompic?type=${encodeURIComponent(type)}`;
+
+    for (const base of API_BASES) {
+        for (let i = 1; i <= MAX_RETRIES; i++) {
+            try {
+                const res = await axios.get(`${base}${apiPath}`, {
+                    responseType: 'arraybuffer',
+                    timeout: 30000,
+                    headers: { 'User-Agent': 'Mozilla/5.0' }
+                });
+                const ctype = String(res.headers['content-type'] || '');
+                if (res.status === 200 && res.data && ctype.startsWith('image/')) {
+                    return Buffer.from(res.data);
+                }
+                throw new Error('not_image');
+            } catch (err) {
+                lastErr = err;
+                if (i < MAX_RETRIES) await sleep(1200);
             }
-            throw new Error('not_image');
-        } catch (err) {
-            if (i === MAX_RETRIES) throw err;
-            await sleep(1200);
         }
     }
+    throw lastErr || new Error('randompic_failed');
 }
 
 async function sendRandomPic(sock, msg, type, footerText) {

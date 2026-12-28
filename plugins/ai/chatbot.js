@@ -1,8 +1,11 @@
 const axios = require('axios');
 const { getSection, saveSection, onSync } = require('../../lib/dbSync');
 
-const GPT4_API_URL = 'https://kiraxmd-api.onrender.com/api/gpt4';
-const GEMINI_API_URL = 'https://kiraxmd-api.onrender.com/api/gemini';
+const API_BASES = [
+    (process.env.NORA_API || 'https://nora-api-3u2w.onrender.com').replace(/\/+$/, ''),
+    (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '')
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
 const DEFAULT_GPT4_MODEL = '5.6';
 
 const STORE_KEY = 'chatbot_store';
@@ -31,14 +34,14 @@ const FRIENDLY_SYSTEM_RULE = [
 ].join(' ');
 
 const DEFAULT_STORE = {
-    allGroups: false,            // true via `.chatbot on grps` / `on all`
-    allDms: false,               // true via `.chatbot on dms` / `on all`
-    chats: {},                   // { [chatJid]: 'on' | 'off' }
-    mode: 'all',                 // 'all' = live every non-cmd text | 'reply' = swipe-reply only
-    primaryApi: 'gpt4',          // 'gpt4' | 'gemini'
+    allGroups: false,
+    allDms: false,
+    chats: {},
+    mode: 'all',
+    primaryApi: 'gpt4',
     model: DEFAULT_GPT4_MODEL,
     maxMessages: DEFAULT_MAX_MESSAGES,
-    histories: {}                // { [userKey]: { updatedAt, messages: [{ role, text, ts }] } }
+    histories: {}
 };
 
 function clampInt(val, min, max, fallback) {
@@ -51,7 +54,6 @@ function normalizeStore(raw) {
     const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
     const api = String(r.primaryApi || 'gpt4').toLowerCase();
     const out = {
-        // Starts OFF by default unless explicitly turned on with new per-chat/scope flags
         allGroups: r.allGroups === true,
         allDms: r.allDms === true,
         chats: {},
@@ -103,7 +105,6 @@ function saveStore() {
     saveSection(STORE_KEY, store);
 }
 
-// Runtime memory guards
 const botMsgIds = new Set();
 const activeUsers = new Set();
 const userCooldowns = new Map();
@@ -241,7 +242,6 @@ async function getGroupMetaCached(sock, groupJid) {
     return cached?.meta || null;
 }
 
-// Consistent isolated per-user key across groups & DMs (LID/PN aware)
 async function resolveUserKey(sock, msg, ctx) {
     const candidates = [
         msg?.key?.participantPn,
@@ -316,7 +316,7 @@ function appendUserTurn(userKey, userText, assistantText) {
 }
 
 // ==========================================
-// 🔌 GET API CALLER (URL-safe + Auto Fallback)
+// 🔌 GET API CALLER (URL-safe + Dual Server Fallback)
 // ==========================================
 function buildCompactPrompt(history, currentPrompt, encodedBudget) {
     const latestBlock = `User: ${currentPrompt}\nAssistant:`;
@@ -362,12 +362,12 @@ function extractApiResult(data) {
     return cleaned;
 }
 
-async function requestSingleEndpoint(apiName, promptText) {
+async function requestSingleEndpoint(baseUrl, apiName, promptText) {
     const encoded = encodeURIComponent(promptText);
     const model = store.model || DEFAULT_GPT4_MODEL;
     const url = apiName === 'gemini'
-        ? `${GEMINI_API_URL}?q=${encoded}`
-        : `${GPT4_API_URL}?prompt=${encoded}&model=${encodeURIComponent(model)}`;
+        ? `${baseUrl}/api/gemini?q=${encoded}`
+        : `${baseUrl}/api/gpt4?prompt=${encoded}&model=${encodeURIComponent(model)}`;
 
     const res = await axios.get(url, {
         timeout: API_TIMEOUT_MS,
@@ -387,18 +387,20 @@ async function callWithFallback(history, currentPrompt) {
     const budgets = [MAX_ENCODED_URL_BUDGET, RETRY_ENCODED_BUDGET, 0];
     let lastErr = null;
 
-    for (const apiName of order) {
-        for (const budget of budgets) {
-            const payload = buildCompactPrompt(history, currentPrompt, budget);
-            try {
-                return await requestSingleEndpoint(apiName, payload);
-            } catch (err) {
-                lastErr = err;
-                const status = err?.response?.status;
-                if (status === 400 || status === 413 || status === 414 || status === 431) {
-                    continue;
+    for (const baseUrl of API_BASES) {
+        for (const apiName of order) {
+            for (const budget of budgets) {
+                const payload = buildCompactPrompt(history, currentPrompt, budget);
+                try {
+                    return await requestSingleEndpoint(baseUrl, apiName, payload);
+                } catch (err) {
+                    lastErr = err;
+                    const status = err?.response?.status;
+                    if (status === 400 || status === 413 || status === 414 || status === 431) {
+                        continue;
+                    }
+                    break;
                 }
-                break;
             }
         }
     }
@@ -519,7 +521,6 @@ module.exports = {
     command: 'chatbot',
     category: 'ai',
 
-    // Live ChatGPT-style listener (runs only in chats where chatbot is ON)
     async before(sock, msg, ctx) {
         if (!msg?.message || msg?.key?.fromMe) return false;
         const from = ctx.from;
@@ -531,7 +532,6 @@ module.exports = {
         const text = extractPlainText(root).trim();
         if (!text) return false;
 
-        // Never intercept live eval (`>`), `pluginai`, bot prefixes, or `@all` mass tags
         if (text.trimStart().startsWith('>')) return false;
         if (/^pluginai(?:\s|$|[,:;-])/i.test(text)) return false;
         if (startsWithBotPrefix(text, ctx.activeSettings)) return false;
@@ -540,7 +540,6 @@ module.exports = {
         const ctxInfo = extractContextInfo(root);
         const stanzaId = ctxInfo?.stanzaId ? String(ctxInfo.stanzaId) : '';
 
-        // Let pluginai handle swipe-replies to its own messages
         if (stanzaId && global.noraPluginAiMsgIds?.has(stanzaId)) return false;
 
         if (store.mode === 'reply') {
@@ -633,7 +632,6 @@ module.exports = {
             return reply('🗑️ *Your chat history has been cleared!*');
         }
 
-        // `autodl`-style ON / OFF
         const scopeSet = ['grps', 'groups', 'allgrps', 'allgroups', 'dms', 'pms', 'alldms', 'allpms', 'all', 'global'];
         if ((first === 'on' || first === 'off') && (args.length === 1 || (args.length === 2 && scopeSet.includes(second)))) {
             if (!isOwner) return reply('⚠️ *Only Owner / Sudo can toggle live chatbot!*');
@@ -669,7 +667,6 @@ module.exports = {
                 return reply(`✅ *ᴄʜᴀᴛʙᴏᴛ (ᴇᴠᴇʀʏᴡʜᴇʀᴇ):* *${isOn ? 'ON ✅' : 'OFF ❌'}*`);
             }
 
-            // Single chat only
             if (isOn) {
                 store.chats[from] = 'on';
             } else if (isGroup ? store.allGroups : store.allDms) {
@@ -734,7 +731,6 @@ module.exports = {
             return reply(`🧹 *Cleared chat history for ${total} user${total === 1 ? '' : 's'}!*`);
         }
 
-        // One-shot `.chatbot <question>` works even when live mode isn't toggled
         const prompt = args.join(' ').trim() || 'Respond to this message.';
         await runChatTurn(sock, msg, ctx, prompt, quotedText, false);
     }

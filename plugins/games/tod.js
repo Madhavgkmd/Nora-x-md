@@ -2,28 +2,41 @@
 const https = require('https');
 const axios = require('axios');
 
-const API_BASE = (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '');
+const API_BASES = [
+    (process.env.NORA_API || 'https://nora-api-3u2w.onrender.com').replace(/\/+$/, ''),
+    (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '')
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
 const ipv4Agent = new https.Agent({ family: 4, keepAlive: false });
 
 async function fetchTod(type) {
     const cleanType = type === 'dare' ? 'dare' : 'truth';
-    const url = `${API_BASE}/api/tod?type=${cleanType}`;
-    const { data } = await axios.get(url, {
-        timeout: 35000,
-        httpsAgent: ipv4Agent,
-        headers: { 'User-Agent': 'Mozilla/5.0' }
-    });
+    let lastErr = null;
 
-    const question = data?.question || (Array.isArray(data?.result) ? data.result[0] : data?.result);
-    if (!data?.status || !question) {
-        throw new Error('Failed to fetch question from API.');
+    for (const base of API_BASES) {
+        try {
+            const url = `${base}/api/tod?type=${cleanType}`;
+            const { data } = await axios.get(url, {
+                timeout: 35000,
+                httpsAgent: ipv4Agent,
+                headers: { 'User-Agent': 'Mozilla/5.0' }
+            });
+
+            const question = data?.question || (Array.isArray(data?.result) ? data.result[0] : data?.result);
+            if (data?.status && question) {
+                return {
+                    type: String(data.type || cleanType).toUpperCase(),
+                    rating: String(data.rating || 'PG').toUpperCase(),
+                    question: String(question).trim()
+                };
+            }
+            throw new Error('Failed to fetch question from API.');
+        } catch (err) {
+            lastErr = err;
+        }
     }
 
-    return {
-        type: String(data.type || cleanType).toUpperCase(),
-        rating: String(data.rating || 'PG').toUpperCase(),
-        question: String(question).trim()
-    };
+    throw lastErr || new Error('Failed to fetch question from API.');
 }
 
 async function sendTod(sock, msg, from, reply, type) {

@@ -1,3 +1,4 @@
+// File: plugins/downloader/yt.js
 const axios = require('axios');
 const https = require('https');
 const crypto = require('crypto');
@@ -23,12 +24,16 @@ try {
 }
 const { decryptPollVote, jidNormalizedUser } = baileys;
 
-const API_BASE = (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '');
+const API_BASES = [
+    (process.env.NORA_API || 'https://nora-api-3u2w.onrender.com').replace(/\/+$/, ''),
+    (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '')
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
 const DEFAULT_FOOTER = '_ᴘᴏᴡᴇʀᴇᴅ ʙʏ ɴᴏʀᴀ x ᴍᴅ_';
 const DEFAULT_OWNER_NAME = 'Madhav';
 const DEFAULT_ALBUM_NAME = 'nora x md';
 const CALM_ERROR = 'Something went wrong. Please try again in a moment.';
-const MAX_RETRIES = 3;
+const MAX_RETRIES = 2;
 const MAX_VIDEO_BYTES = 1024 * 1024 * 1024;      // 1 GB max cap
 const DOC_THRESHOLD_BYTES = 60 * 1024 * 1024;    // <= 60 MB video, > 60 MB document
 const MAX_AUDIO_BYTES = 100 * 1024 * 1024;       // 100 MB cap for audio
@@ -122,18 +127,18 @@ function extractYoutubeUrl(text = '') {
     return id ? `https://www.youtube.com/watch?v=${id}` : null;
 }
 
-function wrapProxyIfNeeded(rawUrl, type = 'video') {
+function wrapProxyIfNeeded(rawUrl, type = 'video', baseUrl = API_BASES[0]) {
     if (!rawUrl) return null;
     try {
         const host = new URL(rawUrl).hostname;
         if (IP_LOCKED_HOSTS.test(host)) {
-            return `${API_BASE}/api/ytstream?url=${encodeURIComponent(rawUrl)}&type=${type}`;
+            return `${baseUrl}/api/ytstream?url=${encodeURIComponent(rawUrl)}&type=${type}`;
         }
     } catch {}
     return rawUrl;
 }
 
-function extractMediaInfo(data, fallbackTitle = 'YouTube Media', type = 'video') {
+function extractMediaInfo(data, fallbackTitle = 'YouTube Media', type = 'video', baseUrl = API_BASES[0]) {
     const res = data?.result;
     let rawUrl = null;
     let thumbUrl = null;
@@ -165,7 +170,7 @@ function extractMediaInfo(data, fallbackTitle = 'YouTube Media', type = 'video')
 
     const rawTitle = data?.title || (res && !Array.isArray(res) ? res.title : null) || fallbackTitle;
     return {
-        url: wrapProxyIfNeeded(rawUrl, type),
+        url: wrapProxyIfNeeded(rawUrl, type, baseUrl),
         title: cleanTitle(rawTitle),
         thumbnail: thumbUrl || null
     };
@@ -240,11 +245,18 @@ async function fetchJsonWithRetry(url, timeoutMs = 60000, retries = MAX_RETRIES)
 }
 
 async function searchYts(query) {
-    const data = await fetchJsonWithRetry(`${API_BASE}/api/yts?q=${encodeURIComponent(query)}`, 40000, MAX_RETRIES);
-    if (!Array.isArray(data.result) || !data.result.length) {
-        throw new Error('empty');
+    let lastErr = null;
+    for (const base of API_BASES) {
+        try {
+            const data = await fetchJsonWithRetry(`${base}/api/yts?q=${encodeURIComponent(query)}`, 40000, MAX_RETRIES);
+            if (Array.isArray(data.result) && data.result.length) {
+                return data.result;
+            }
+        } catch (err) {
+            lastErr = err;
+        }
     }
-    return data.result;
+    throw lastErr || new Error('empty');
 }
 
 async function fetchQuickTitle(ytUrl) {
@@ -332,29 +344,34 @@ async function downloadStreamToTemp(url, ext = 'mp4', maxBytes = MAX_VIDEO_BYTES
     });
 }
 
-async function fetchAndDownloadWithRetry({ apiUrl, fallbackTitle, type, ext, maxBytes, onTitle }) {
+async function fetchAndDownloadWithRetry({ apiPath, fallbackTitle, type, ext, maxBytes, onTitle }) {
     let lastErr = null;
-    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-        try {
-            const data = await fetchJsonWithRetry(apiUrl, type === 'audio' ? 45000 : 60000, 2);
-            const { url: mediaUrl, title, thumbnail } = extractMediaInfo(data, fallbackTitle, type);
-            if (!mediaUrl) throw new Error(`empty_${type}_url`);
+    let titleUpdated = false;
 
-            if (attempt === 1 && typeof onTitle === 'function') {
-                await onTitle(title);
-            }
+    for (const base of API_BASES) {
+        for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+            try {
+                const data = await fetchJsonWithRetry(`${base}${apiPath}`, type === 'audio' ? 45000 : 60000, 2);
+                const { url: mediaUrl, title, thumbnail } = extractMediaInfo(data, fallbackTitle, type, base);
+                if (!mediaUrl) throw new Error(`empty_${type}_url`);
 
-            const downloaded = await downloadStreamToTemp(mediaUrl, ext, maxBytes);
-            return { ...downloaded, title, thumbnail };
-        } catch (err) {
-            lastErr = err;
-            const msgStr = String(err?.message || '');
-            if (msgStr.startsWith('file_too_large:') || err?.code === 'ENOSPC' || /ENOSPC/i.test(msgStr)) {
-                throw err;
-            }
-            if (attempt < MAX_RETRIES) {
-                console.warn(`[${type.toUpperCase()}] Attempt ${attempt}/${MAX_RETRIES} failed (${msgStr}), retrying...`);
-                await sleep(1500);
+                if (!titleUpdated && typeof onTitle === 'function') {
+                    titleUpdated = true;
+                    await onTitle(title);
+                }
+
+                const downloaded = await downloadStreamToTemp(mediaUrl, ext, maxBytes);
+                return { ...downloaded, title, thumbnail };
+            } catch (err) {
+                lastErr = err;
+                const msgStr = String(err?.message || '');
+                if (msgStr.startsWith('file_too_large:') || err?.code === 'ENOSPC' || /ENOSPC/i.test(msgStr)) {
+                    throw err;
+                }
+                if (attempt < MAX_RETRIES) {
+                    console.warn(`[${type.toUpperCase()}] ${base} attempt ${attempt}/${MAX_RETRIES} failed (${msgStr}), retrying...`);
+                    await sleep(1200);
+                }
             }
         }
     }
@@ -414,7 +431,7 @@ async function downloadAndSendBestVideo(sock, from, targetUrl, fallbackTitle, fo
     let tempPath = null;
     try {
         const result = await fetchAndDownloadWithRetry({
-            apiUrl: `${API_BASE}/api/ytv?url=${encodeURIComponent(targetUrl)}&quality=2160`,
+            apiPath: `/api/ytv?url=${encodeURIComponent(targetUrl)}&quality=2160`,
             fallbackTitle: fallbackTitle || 'YouTube Video',
             type: 'video',
             ext: 'mp4',
@@ -477,7 +494,7 @@ async function downloadAndSendAudio(sock, from, targetUrl, fallbackTitle, quoted
     let tempPath = null;
     try {
         const result = await fetchAndDownloadWithRetry({
-            apiUrl: `${API_BASE}/api/yta?url=${encodeURIComponent(targetUrl)}`,
+            apiPath: `/api/yta?url=${encodeURIComponent(targetUrl)}`,
             fallbackTitle: fallbackTitle || 'YouTube Audio',
             type: 'audio',
             ext: 'mp3',

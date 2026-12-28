@@ -1,3 +1,4 @@
+// File: plugins/downloader/downloader.js
 const axios = require('axios');
 const https = require('https');
 const fs = require('fs');
@@ -5,11 +6,41 @@ const fsp = fs.promises;
 const os = require('os');
 const path = require('path');
 
+const API_BASES = [
+    (process.env.NORA_API || 'https://nora-api-3u2w.onrender.com').replace(/\/+$/, ''),
+    (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '')
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const ipv4Agent = new https.Agent({ family: 4, keepAlive: false });
 const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
 const MAX_MEDIA_BYTES = 1024 * 1024 * 1024; // 1 GB max cap
 const DOC_THRESHOLD_MB = 60;                // <= 60 MB video, > 60 MB document
+
+async function fetchApiWithFallback(apiPath, timeout = 35000, validator = null) {
+    let lastErr = null;
+    for (const base of API_BASES) {
+        for (let i = 1; i <= 2; i++) {
+            try {
+                const { data } = await axios.get(`${base}${apiPath}`, {
+                    timeout,
+                    httpsAgent: ipv4Agent,
+                    headers: { 'User-Agent': CHROME_UA }
+                });
+                if (typeof validator === 'function') {
+                    if (validator(data)) return data;
+                    throw new Error(data?.error || 'Invalid API response');
+                }
+                if (data) return data;
+                throw new Error('Empty API response');
+            } catch (err) {
+                lastErr = err;
+                if (i < 2) await sleep(1000);
+            }
+        }
+    }
+    throw lastErr || new Error('API request failed.');
+}
 
 function extractFbUrl(text = '') {
     const match = String(text).match(/https?:\/\/(?:[\w-]+\.)?(?:facebook\.com|fb\.watch|fb\.gg)\/[^\s<>'"]+/i);
@@ -176,19 +207,11 @@ module.exports = [
             await sock.sendMessage(from, { react: { text: '🔍', key: msg.key } }).catch(() => {});
 
             try {
-                const apiURL = `https://kiraxmd-api.onrender.com/api/insta?url=${encodeURIComponent(query)}`;
-                let data;
-
-                for (let i = 1; i <= 3; i++) {
-                    try {
-                        const response = await axios.get(apiURL, { timeout: 30000, httpsAgent: ipv4Agent });
-                        data = response.data;
-                        break;
-                    } catch (err) {
-                        if (i === 3) throw new Error('API failed after 3 retries. Link might be invalid.');
-                        await sleep(1000);
-                    }
-                }
+                const data = await fetchApiWithFallback(
+                    `/api/insta?url=${encodeURIComponent(query)}`,
+                    30000,
+                    (d) => Boolean(d?.status && d?.result)
+                );
 
                 const rawList = Array.isArray(data?.result) ? data.result : (data?.result ? [data.result] : []);
                 const mediaList = rawList
@@ -276,26 +299,11 @@ module.exports = [
 
             let tempPath = null;
             try {
-                const apiURL = `https://kiraxmd-api.onrender.com/api/fb?url=${encodeURIComponent(query)}`;
-                let data;
-
-                for (let i = 1; i <= 3; i++) {
-                    try {
-                        const response = await axios.get(apiURL, {
-                            timeout: 45000,
-                            httpsAgent: ipv4Agent,
-                            headers: { 'User-Agent': CHROME_UA }
-                        });
-                        if (response.data?.status && response.data?.result) {
-                            data = response.data;
-                            break;
-                        }
-                        throw new Error(response.data?.error || 'Invalid API response');
-                    } catch (err) {
-                        if (i === 3) throw new Error(err?.response?.data?.error || err.message || 'Could not fetch the Facebook video.');
-                        await sleep(1500);
-                    }
-                }
+                const data = await fetchApiWithFallback(
+                    `/api/fb?url=${encodeURIComponent(query)}`,
+                    45000,
+                    (d) => Boolean(d?.status && d?.result)
+                );
 
                 const videoUrls = extractFbVideoUrls(data);
                 if (!videoUrls.length) {
@@ -381,8 +389,11 @@ module.exports = [
 
                 if (urlMatch) {
                     const pinUrl = urlMatch[0];
-                    const apiURL = `https://kiraxmd-api.onrender.com/api/pinterest?url=${encodeURIComponent(pinUrl)}`;
-                    const { data } = await axios.get(apiURL, { timeout: 30000, httpsAgent: ipv4Agent });
+                    const data = await fetchApiWithFallback(
+                        `/api/pinterest?url=${encodeURIComponent(pinUrl)}`,
+                        30000,
+                        (d) => Boolean(d?.url || d?.result?.url || d?.result?.video || d?.result?.image)
+                    );
 
                     const downloadUrl = data?.url || data?.result?.url || data?.result?.video || data?.result?.image;
                     if (!downloadUrl) throw new Error('Could not fetch the Pinterest media.');
@@ -415,9 +426,10 @@ module.exports = [
                     return;
                 }
 
-                const { data } = await axios.get(
-                    `https://kiraxmd-api.onrender.com/api/pinsearch?q=${encodeURIComponent(query)}`,
-                    { timeout: 30000, httpsAgent: ipv4Agent }
+                const data = await fetchApiWithFallback(
+                    `/api/pinsearch?q=${encodeURIComponent(query)}`,
+                    30000,
+                    (d) => Boolean(d?.status && Array.isArray(d?.result) && d.result.length)
                 );
 
                 const list = Array.isArray(data?.result) ? data.result.filter(x => x.image_url) : [];

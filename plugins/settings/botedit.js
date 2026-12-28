@@ -12,8 +12,16 @@ try {
     } catch {}
 }
 
-const API_BASE = (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '');
-const UPLOAD_API_URL = (process.env.UPLOAD_RELAY_URL || `${API_BASE}/api/upload`).trim();
+const API_BASES = [
+    (process.env.NORA_API || 'https://nora-api-3u2w.onrender.com').replace(/\/+$/, ''),
+    (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '')
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
+const UPLOAD_API_URLS = [
+    ...(process.env.UPLOAD_RELAY_URL ? [process.env.UPLOAD_RELAY_URL.trim().replace(/\/+$/, '')] : []),
+    ...API_BASES.map((b) => `${b}/api/upload`)
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
 const DEFAULT_MENU_IMAGE = 'https://files.catbox.moe/6vit0z.png';
 const DEFAULT_BOT_NAME = 'NORA X MD';
 const DEFAULT_OWNER_NAME = 'Madhav';
@@ -206,7 +214,7 @@ function ensureCallListener(sock, activeSettings) {
 }
 
 // ==========================================
-// 🖼️ IMAGE UPLOAD HELPER
+// 🖼️ IMAGE UPLOAD HELPER (Nora API -> Kira API -> Catbox -> Uguu)
 // ==========================================
 async function streamToBufferBounded(stream, maxBytes) {
     const chunks = [];
@@ -225,8 +233,8 @@ async function streamToBufferBounded(stream, maxBytes) {
 async function uploadImageBuffer(buffer, fileName = `menu_${Date.now()}.jpg`, mime = 'image/jpeg') {
     const cleanMime = String(mime || 'image/jpeg').split(';')[0].trim().toLowerCase() || 'image/jpeg';
 
-    if (UPLOAD_API_URL) {
-        const rawEndpoint = `${UPLOAD_API_URL}?filename=${encodeURIComponent(fileName)}`;
+    for (const uploadUrl of UPLOAD_API_URLS) {
+        const rawEndpoint = `${uploadUrl}?filename=${encodeURIComponent(fileName)}`;
         for (let attempt = 1; attempt <= 2; attempt++) {
             try {
                 const { data } = await axios.post(rawEndpoint, buffer, {
@@ -243,7 +251,7 @@ async function uploadImageBuffer(buffer, fileName = `menu_${Date.now()}.jpg`, mi
                 if (status === 400 || status === 415) {
                     try {
                         const { data } = await axios.post(
-                            UPLOAD_API_URL,
+                            uploadUrl,
                             { base64: buffer.toString('base64'), filename: fileName, mime: cleanMime },
                             { timeout: 35000, maxBodyLength: 20 * 1024 * 1024, httpsAgent: ipv4Agent, headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0' } }
                         );

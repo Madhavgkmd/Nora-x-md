@@ -1,7 +1,12 @@
+// File: plugins/downloader/autodl.js
 const axios = require('axios');
 const { getSection, saveSection, onSync } = require('../../lib/dbSync');
 
-const API_BASE = (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '');
+const API_BASES = [
+    (process.env.NORA_API || 'https://nora-api-3u2w.onrender.com').replace(/\/+$/, ''),
+    (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '')
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
 const NORA_FOOTER = '\n\n_ᴘᴏᴡᴇʀᴇᴅ ʙʏ ɴᴏʀᴀ x ᴍᴅ_';
 const CALM_ERROR = '⚠️ Something went wrong. Please try again in a moment.';
 const MAX_RETRIES = 3;
@@ -143,19 +148,33 @@ function isDuplicate(from, url) {
 }
 
 async function fallbackApiDownload(sock, msg, from, platform, url) {
-    const { data } = await axios.get(`${API_BASE}${platform.apiPath}${encodeURIComponent(url)}`, { timeout: 30000 });
-    const res = data?.result || data?.data || data;
-    const mediaUrl =
-        res?.download ||
-        res?.stream_url ||
-        res?.url ||
-        res?.video ||
-        res?.hd ||
-        res?.sd ||
-        res?.download_url ||
-        (Array.isArray(res) ? (res[0]?.url || res[0]?.video) : null);
+    let mediaUrl = null;
+    let lastErr = null;
 
-    if (!mediaUrl || typeof mediaUrl !== 'string') throw new Error('empty');
+    for (const base of API_BASES) {
+        try {
+            const { data } = await axios.get(`${base}${platform.apiPath}${encodeURIComponent(url)}`, { timeout: 30000 });
+            const res = data?.result || data?.data || data;
+            const candidate =
+                res?.download ||
+                res?.stream_url ||
+                res?.url ||
+                res?.video ||
+                res?.hd ||
+                res?.sd ||
+                res?.download_url ||
+                (Array.isArray(res) ? (res[0]?.url || res[0]?.video) : null);
+
+            if (candidate && typeof candidate === 'string') {
+                mediaUrl = candidate;
+                break;
+            }
+        } catch (err) {
+            lastErr = err;
+        }
+    }
+
+    if (!mediaUrl) throw lastErr || new Error('empty');
 
     const isImage = /\.(jpg|jpeg|png|webp)(\?|$)/i.test(mediaUrl);
     if (isImage) {

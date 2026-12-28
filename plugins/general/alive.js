@@ -1,4 +1,8 @@
+// File: plugins/general/alive.js
 const os = require('os');
+const https = require('https');
+const axios = require('axios');
+const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
 
 let dbSync = {};
 try {
@@ -8,6 +12,14 @@ try {
         dbSync = require('../lib/dbSync');
     } catch {}
 }
+
+const API_BASES = [
+    (process.env.NORA_API || 'https://nora-api-3u2w.onrender.com').replace(/\/+$/, ''),
+    (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '')
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
+const MAX_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB
+const ipv4Agent = new https.Agent({ family: 4, keepAlive: false });
 
 const DEFAULT_MENU_IMAGE = 'https://files.catbox.moe/6vit0z.png';
 const DEFAULT_ALIVE_TEXT =
@@ -78,6 +90,107 @@ function saveAliveCfg() {
     if (typeof dbSync.saveSection === 'function') {
         dbSync.saveSection('alive_cfg', aliveCfg);
     }
+}
+
+function unwrapMsg(m) {
+    let cur = m;
+    for (let i = 0; i < 8 && cur; i++) {
+        if (cur.deviceSentMessage?.message) cur = cur.deviceSentMessage.message;
+        else if (cur.ephemeralMessage?.message) cur = cur.ephemeralMessage.message;
+        else if (cur.viewOnceMessage?.message) cur = cur.viewOnceMessage.message;
+        else if (cur.viewOnceMessageV2?.message) cur = cur.viewOnceMessageV2.message;
+        else if (cur.viewOnceMessageV2Extension?.message) cur = cur.viewOnceMessageV2Extension.message;
+        else if (cur.documentWithCaptionMessage?.message) cur = cur.documentWithCaptionMessage.message;
+        else break;
+    }
+    return cur;
+}
+
+function extractContextInfo(root) {
+    return (
+        root?.extendedTextMessage?.contextInfo ||
+        root?.imageMessage?.contextInfo ||
+        root?.videoMessage?.contextInfo ||
+        root?.documentMessage?.contextInfo ||
+        {}
+    );
+}
+
+function getReplyOrSelfMedia(msg) {
+    const selfMsg = unwrapMsg(msg.message);
+    const quoted = unwrapMsg(extractContextInfo(selfMsg)?.quotedMessage);
+
+    if (quoted?.imageMessage) return { node: quoted.imageMessage, type: 'image', mime: quoted.imageMessage.mimetype || 'image/jpeg' };
+    if (quoted?.videoMessage) return { node: quoted.videoMessage, type: 'video', mime: quoted.videoMessage.mimetype || 'video/mp4' };
+    if (selfMsg?.imageMessage) return { node: selfMsg.imageMessage, type: 'image', mime: selfMsg.imageMessage.mimetype || 'image/jpeg' };
+    if (selfMsg?.videoMessage) return { node: selfMsg.videoMessage, type: 'video', mime: selfMsg.videoMessage.mimetype || 'video/mp4' };
+    return null;
+}
+
+async function streamToBufferBounded(stream, maxBytes) {
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of stream) {
+        total += chunk.length;
+        if (total > maxBytes) {
+            if (typeof stream?.destroy === 'function') stream.destroy();
+            throw new Error(`File too large (max ${(maxBytes / 1024 / 1024).toFixed(0)} MB)`);
+        }
+        chunks.push(chunk);
+    }
+    return Buffer.concat(chunks, total);
+}
+
+async function uploadMediaBuffer(buffer, fileName, mime = 'image/jpeg') {
+    const cleanMime = String(mime || 'image/jpeg').split(';')[0].trim().toLowerCase() || 'image/jpeg';
+
+    // 1. Try Nora API (1st) & Kira API (2nd) /api/upload
+    for (const base of API_BASES) {
+        const endpoint = `${base}/api/upload?filename=${encodeURIComponent(fileName)}`;
+        try {
+            const { data } = await axios.post(endpoint, buffer, {
+                timeout: 35000,
+                maxBodyLength: 20 * 1024 * 1024,
+                httpsAgent: ipv4Agent,
+                transformRequest: [(d) => d],
+                headers: { 'Content-Type': cleanMime, 'Content-Length': buffer.length, 'User-Agent': 'Mozilla/5.0' }
+            });
+            const rawUrl = data?.result?.url || (typeof data?.result === 'string' ? data.result : '') || data?.url || '';
+            if (data?.status !== false && /^https?:\/\//i.test(rawUrl.trim())) return rawUrl.trim();
+        } catch {}
+    }
+
+    // 2. Direct Catbox Fallback
+    const blob = new Blob([buffer], { type: cleanMime });
+    try {
+        const form = new FormData();
+        form.append('reqtype', 'fileupload');
+        form.append('fileToUpload', blob, fileName);
+        const res = await fetch('https://catbox.moe/user/api.php', {
+            method: 'POST',
+            body: form,
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+            signal: AbortSignal.timeout(25000)
+        });
+        const text = (await res.text()).trim();
+        if (res.ok && text.startsWith('http')) return text;
+    } catch {}
+
+    // 3. Uguu Fallback
+    try {
+        const form = new FormData();
+        form.append('files[]', blob, fileName);
+        const res = await fetch('https://uguu.se/upload', {
+            method: 'POST',
+            body: form,
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+            signal: AbortSignal.timeout(25000)
+        });
+        const data = await res.json();
+        if (data?.success && data?.files?.[0]?.url) return data.files[0].url;
+    } catch {}
+
+    throw new Error('Media upload failed. Try passing a direct URL.');
 }
 
 function getExactRawArgs(msg) {
@@ -164,7 +277,6 @@ module.exports = [
 
             let template = aliveCfg.text || DEFAULT_ALIVE_TEXT;
 
-            // Detect media flags ($pp, $botpp, $menuimg)
             const useUserPP = /\$pp\b/i.test(template);
             const useBotPP = /\$botpp\b/i.test(template);
             const useMenuImg = /\$menuimg\b/i.test(template);
@@ -192,7 +304,6 @@ module.exports = [
 
             const mentions = /\$user\b/i.test(template) ? [targetJid] : [];
 
-            // Resolve image URL if any media flag or custom mediaUrl is active
             let imageUrl = '';
             if (useUserPP) {
                 try { imageUrl = await sock.profilePictureUrl(targetJid, 'image'); } catch {}
@@ -235,15 +346,41 @@ module.exports = [
         command: 'setalive',
         aliases: ['aliveset', 'editalive'],
         category: 'settings',
-        execute: async (sock, msg, args, { reply, isOwner, prefix }) => {
+        execute: async (sock, msg, args, { from, reply, isOwner, prefix }) => {
             if (!isOwner) return reply('⚠️ *ᴏɴʟʏ ᴏᴡɴᴇʀ / ꜱᴜᴅᴏ ᴄᴀɴ ᴇᴅɪᴛ ᴀʟɪᴠᴇ ᴍᴇꜱꜱᴀɢᴇ!*');
             const p = prefix || '.';
             const rawText = getExactRawArgs(msg).trim();
+            const low = rawText.toLowerCase();
+            const attachedMedia = getReplyOrSelfMedia(msg);
+
+            // Reply to photo/video with `.setalive media` or just `.setalive`
+            if (attachedMedia && (!rawText || low === 'media')) {
+                await sock.sendMessage(from, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+                try {
+                    const stream = await downloadContentFromMessage(attachedMedia.node, attachedMedia.type);
+                    const buffer = await streamToBufferBounded(stream, MAX_UPLOAD_BYTES);
+                    const mime = String(attachedMedia.mime || '').split(';')[0].trim().toLowerCase();
+                    const ext = attachedMedia.type === 'video'
+                        ? 'mp4'
+                        : (mime.includes('png') ? 'png' : (mime.includes('webp') ? 'webp' : 'jpg'));
+
+                    const uploadedUrl = await uploadMediaBuffer(buffer, `alive_${Date.now()}.${ext}`, mime);
+                    aliveCfg.mediaUrl = uploadedUrl;
+                    saveAliveCfg();
+
+                    await sock.sendMessage(from, { react: { text: '✅', key: msg.key } }).catch(() => {});
+                    return reply(`✅ *ᴀʟɪᴠᴇ ᴍᴇᴅɪᴀ ᴜᴘʟᴏᴀᴅᴇᴅ & ꜱᴀᴠᴇᴅ!*\n*🔗 ᴜʀʟ:* ${uploadedUrl}`);
+                } catch (err) {
+                    await sock.sendMessage(from, { react: { text: '❌', key: msg.key } }).catch(() => {});
+                    return reply(`❌ *ᴜᴘʟᴏᴀᴅ ᴇʀʀᴏʀ:* ${err.message}`);
+                }
+            }
 
             if (!rawText) {
                 return reply(
                     `╭━━〔 *⚙️ ꜱᴇᴛ ᴀʟɪᴠᴇ* 〕━━╮\n` +
                     `┃ • \`${p}setalive <text>\` — Set custom text\n` +
+                    `┃ • \`${p}setalive media\` — Reply to photo/video\n` +
                     `┃ • \`${p}setalive media <url>\` — Set image/video URL\n` +
                     `┃ • \`${p}setalive media off\` — Remove custom media\n` +
                     `┃ • \`${p}setalive reset\` — Reset to default\n` +
@@ -252,8 +389,6 @@ module.exports = [
                     `_Ex: \`${p}setalive Hey $user! $botname is online • $time $pp\`_`
                 );
             }
-
-            const low = rawText.toLowerCase();
 
             if (low === 'reset' || low === 'default') {
                 aliveCfg = { ...DEFAULT_ALIVE_CFG };
@@ -269,7 +404,7 @@ module.exports = [
                     return reply('✅ *ᴄᴜꜱᴛᴏᴍ ᴀʟɪᴠᴇ ᴍᴇᴅɪᴀ ʀᴇᴍᴏᴠᴇᴅ!*');
                 }
                 if (!/^https?:\/\/\S+/i.test(mediaArg)) {
-                    return reply(`⚠️ *Provide a valid image/video URL!*\n_Ex: \`${p}setalive media https://files.catbox.moe/xxx.jpg\`_`);
+                    return reply(`⚠️ *Provide a valid image/video URL or reply to a photo!*\n_Ex: \`${p}setalive media https://files.catbox.moe/xxx.jpg\`_`);
                 }
                 aliveCfg.mediaUrl = mediaArg.split(/\s+/)[0];
                 saveAliveCfg();

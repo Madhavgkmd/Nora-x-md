@@ -1,8 +1,13 @@
+// File: plugins/downloader/downloader_2.js
 const axios = require('axios');
 
-const API_BASE = (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '');
+const API_BASES = [
+    (process.env.NORA_API || 'https://nora-api-3u2w.onrender.com').replace(/\/+$/, ''),
+    (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '')
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
 const CALM_ERROR = '⚠️ Something went wrong. Please try again in a moment.';
-const MAX_RETRIES = 3;
+const MAX_RETRIES = 2;
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -47,12 +52,20 @@ async function withRetry(fn, retries = MAX_RETRIES, delayMs = 1500) {
     }
 }
 
-async function fetchJsonWithRetry(url, timeout = 25000) {
-    return withRetry(async () => {
-        const { data } = await axios.get(url, { timeout });
-        if (data && (data.status === true || data.status === 'success')) return data;
-        throw new Error('invalid_response');
-    });
+async function fetchApiJson(apiPath, timeout = 25000) {
+    let lastErr = null;
+    for (const base of API_BASES) {
+        try {
+            return await withRetry(async () => {
+                const { data } = await axios.get(`${base}${apiPath}`, { timeout });
+                if (data && (data.status === true || data.status === 'success')) return data;
+                throw new Error('invalid_response');
+            });
+        } catch (err) {
+            lastErr = err;
+        }
+    }
+    throw lastErr || new Error('all_apis_failed');
 }
 
 async function fetchBufferWithRetry(url, timeout = 45000, maxContentLength) {
@@ -70,7 +83,7 @@ async function fetchBufferWithRetry(url, timeout = 45000, maxContentLength) {
             };
         }
         throw new Error('invalid_buffer');
-    });
+    }, 3);
 }
 
 module.exports = [
@@ -92,8 +105,7 @@ module.exports = [
             await sock.sendMessage(from, { react: { text: '🔍', key: msg.key } });
 
             try {
-                const apiURL = `${API_BASE}/api/terabox?url=${encodeURIComponent(query)}`;
-                const data = await fetchJsonWithRetry(apiURL, 30000);
+                const data = await fetchApiJson(`/api/terabox?url=${encodeURIComponent(query)}`, 30000);
 
                 if (data.status !== 'success' || !data.url) throw new Error('empty');
 
@@ -154,15 +166,13 @@ module.exports = [
                 let spotifyUrl = query;
 
                 if (!query.includes('spotify.com')) {
-                    const searchApi = `${API_BASE}/api/spotifysearch?q=${encodeURIComponent(query)}&limit=1`;
-                    const searchData = await fetchJsonWithRetry(searchApi);
+                    const searchData = await fetchApiJson(`/api/spotifysearch?q=${encodeURIComponent(query)}&limit=1`);
 
                     if (!searchData.result || searchData.result.length === 0) throw new Error('empty');
                     spotifyUrl = searchData.result[0].spotify_url;
                 }
 
-                const dlApi = `${API_BASE}/api/spotify?url=${encodeURIComponent(spotifyUrl)}`;
-                const dlData = await fetchJsonWithRetry(dlApi);
+                const dlData = await fetchApiJson(`/api/spotify?url=${encodeURIComponent(spotifyUrl)}`);
 
                 if (!dlData.result || !dlData.result.mp3) throw new Error('empty');
 
@@ -210,8 +220,7 @@ module.exports = [
             await sock.sendMessage(from, { react: { text: '🔍', key: msg.key } });
 
             try {
-                const apiURL = `${API_BASE}/api/tiktok?url=${encodeURIComponent(query)}`;
-                const data = await fetchJsonWithRetry(apiURL);
+                const data = await fetchApiJson(`/api/tiktok?url=${encodeURIComponent(query)}`);
 
                 if (!data?.result?.video_url) throw new Error('empty');
 
@@ -247,8 +256,7 @@ module.exports = [
             await sock.sendMessage(from, { react: { text: '⏳', key: msg.key } });
 
             try {
-                const apiURL = `${API_BASE}/api/twitter?url=${encodeURIComponent(query)}`;
-                const data = await fetchJsonWithRetry(apiURL, 20000);
+                const data = await fetchApiJson(`/api/twitter?url=${encodeURIComponent(query)}`, 20000);
                 const videoUrl = data?.result?.video_url;
 
                 if (!videoUrl) throw new Error('empty');

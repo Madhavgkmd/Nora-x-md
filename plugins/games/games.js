@@ -1,12 +1,31 @@
+// File: plugins/games/games.js
 const axios = require('axios');
 const { addXP, getUserXP, formatPlayerTag, formatXPBadge, getLeaderboard, cleanDigits } = require('./xpStore');
 
-const API_BASE = 'https://kiraxmd-api.onrender.com';
+const API_BASES = [
+    (process.env.NORA_API || 'https://nora-api-3u2w.onrender.com').replace(/\/+$/, ''),
+    (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '')
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
 const NORA_FOOTER = '\n\n_ᴘᴏᴡᴇʀᴇᴅ ʙʏ ɴᴏʀᴀ ᴀʀᴇɴᴀ_';
 const TIMEOUT_MS = 30 * 1000; // Silent 30s timeout
 
 const pokeByMsgId = new Map();
 const scrambleByMsgId = new Map();
+
+async function fetchApiJson(apiPath, timeout = 30000) {
+    let lastErr = null;
+    for (const base of API_BASES) {
+        try {
+            const { data } = await axios.get(`${base}${apiPath}`, { timeout });
+            if (data && data.status) return data;
+            throw new Error('empty');
+        } catch (err) {
+            lastErr = err;
+        }
+    }
+    throw lastErr || new Error('API request failed.');
+}
 
 const POKE_FULL_GUIDE =
     `╭━━〔 *⚔️ ᴘᴏᴋᴇ́ᴍᴏɴ ʙᴀᴛᴛʟᴇ — ꜰᴜʟʟ ɢᴜɪᴅᴇ* 〕━━╮\n\n` +
@@ -135,7 +154,7 @@ function getTypeMultiplier(atkTypes = [], defTypes = []) {
 }
 
 async function fetchPokemon(name) {
-    const { data } = await axios.get(`${API_BASE}/api/pokemon?q=${encodeURIComponent(name.toLowerCase())}`, { timeout: 30000 });
+    const data = await fetchApiJson(`/api/pokemon?q=${encodeURIComponent(name.toLowerCase())}`, 30000);
     if (!data?.status || !data?.result) throw new Error(`Pokémon "${name}" not found.`);
     const p = data.result;
     const s = p.stats || {};
@@ -190,7 +209,7 @@ function formatBattleCard(battle, headerNote = '') {
 }
 
 async function fetchScrambleWord() {
-    const { data } = await axios.get(`${API_BASE}/api/scramble`, { timeout: 30000 });
+    const data = await fetchApiJson('/api/scramble', 30000);
     if (!data?.status || !data?.scrambled || !data?.answer) throw new Error('Could not fetch scramble word.');
     return {
         scrambled: String(data.scrambled).toUpperCase(),
@@ -244,7 +263,7 @@ module.exports = [
 
             await sock.sendMessage(from, { react: { text: '⚡', key: msg.key } });
             try {
-                const { data } = await axios.get(`${API_BASE}/api/pokemon?q=${encodeURIComponent(name)}`, { timeout: 30000 });
+                const data = await fetchApiJson(`/api/pokemon?q=${encodeURIComponent(name)}`, 30000);
                 if (!data?.status || !data?.result) throw new Error('Pokémon not found.');
 
                 const p = data.result;

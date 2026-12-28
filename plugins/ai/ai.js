@@ -1,9 +1,13 @@
 const axios = require('axios');
 const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
 
-const API_BASE = (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '');
+const API_BASES = [
+    (process.env.NORA_API || 'https://nora-api-3u2w.onrender.com').replace(/\/+$/, ''),
+    (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '')
+].filter((v, i, a) => v && a.indexOf(v) === i);
+
 const CALM_ERROR = '⚠️ Something went wrong. Please try again in a moment.';
-const MAX_RETRIES = 3;
+const MAX_RETRIES = 2;
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 function unwrapMsg(m) {
@@ -47,15 +51,22 @@ async function sendCalmError(sock, from, msg) {
     } catch {}
 }
 
-async function withRetry(fn, retries = MAX_RETRIES, delayMs = 1200) {
-    for (let attempt = 1; attempt <= retries; attempt++) {
-        try {
-            return await fn();
-        } catch (err) {
-            if (attempt >= retries) throw err;
-            await sleep(delayMs);
+async function callApiWithFallback(pathWithQuery, extractFn, retries = MAX_RETRIES, delayMs = 1200) {
+    let lastErr = null;
+    for (const base of API_BASES) {
+        for (let attempt = 1; attempt <= retries; attempt++) {
+            try {
+                const { data } = await axios.get(`${base}${pathWithQuery}`, { timeout: 60000 });
+                const val = extractFn(data);
+                if (val) return val;
+                throw new Error('empty');
+            } catch (err) {
+                lastErr = err;
+                if (attempt < retries) await sleep(delayMs);
+            }
         }
     }
+    throw lastErr || new Error('all_apis_failed');
 }
 
 async function streamToBuffer(stream) {
@@ -155,13 +166,15 @@ function createAiChatCommand(command, model, emoji, aliases = []) {
             const from = msg.key.remoteJid;
             const query = getQuery(msg, args);
             if (!query) {
-                return reply(`⚠️ *Provide a prompt!*\n_Ex: ${prefix || '.'}${command} hey_`); }  await sock.sendMessage(from, { react: { text: emoji, key: msg.key } }); try { const answer = await withRetry(async () => { const { data } = await axios.get( `${API_BASE}/api/aichat?prompt=${encodeURIComponent(query)}&model=${encodeURIComponent(model)}`,
-                        { timeout: 60000 }
-                    );
-                    const resText = data?.result?.response;
-                    if (data?.status && resText) return String(resText).trim();
-                    throw new Error('empty');
-                });
+                return reply(`⚠️ *Provide a prompt!*\n_Ex: ${prefix || '.'}${command} hey_`);
+            }
+
+            await sock.sendMessage(from, { react: { text: emoji, key: msg.key } });
+            try {
+                const answer = await callApiWithFallback(
+                    `/api/aichat?prompt=${encodeURIComponent(query)}&model=${encodeURIComponent(model)}`,
+                    (data) => (data?.status && data?.result?.response ? String(data.result.response).trim() : '')
+                );
 
                 await sock.sendMessage(from, { react: { text: '✨', key: msg.key } });
                 await sock.sendMessage(from, { text: answer }, { quoted: msg });
@@ -187,14 +200,10 @@ module.exports = [
 
             await sock.sendMessage(from, { react: { text: '🧠', key: msg.key } });
             try {
-                let aiResponse = await withRetry(async () => {
-                    const { data } = await axios.get(
-                        `${API_BASE}/api/gpt4?prompt=${encodeURIComponent(query)}&model=5.6`,
-                        { timeout: 60000 }
-                    );
-                    if (data?.status && data?.result) return String(data.result);
-                    throw new Error('empty');
-                });
+                let aiResponse = await callApiWithFallback(
+                    `/api/gpt4?prompt=${encodeURIComponent(query)}&model=5.6`,
+                    (data) => (data?.status && data?.result ? String(data.result) : '')
+                );
 
                 aiResponse = aiResponse
                     .replace(/---\s*<Carousel[^>]*>[\s\S]*?<\/Carousel>/gi, '')
@@ -226,11 +235,10 @@ module.exports = [
 
             await sock.sendMessage(from, { react: { text: '🤖', key: msg.key } });
             try {
-                const text = await withRetry(async () => {
-                    const { data } = await axios.get(`${API_BASE}/api/claude?text=${encodeURIComponent(query)}`, { timeout: 60000 });
-                    if (data?.status && data?.result) return String(data.result).trim();
-                    throw new Error('empty');
-                });
+                const text = await callApiWithFallback(
+                    `/api/claude?text=${encodeURIComponent(query)}`,
+                    (data) => (data?.status && data?.result ? String(data.result).trim() : '')
+                );
 
                 await sock.sendMessage(from, { react: { text: '✨', key: msg.key } });
                 await sock.sendMessage(from, { text }, { quoted: msg });
@@ -254,11 +262,10 @@ module.exports = [
 
             await sock.sendMessage(from, { react: { text: '✨', key: msg.key } });
             try {
-                const text = await withRetry(async () => {
-                    const { data } = await axios.get(`${API_BASE}/api/ai?q=${encodeURIComponent(query)}`, { timeout: 60000 });
-                    if (data?.status && data?.result) return String(data.result).trim();
-                    throw new Error('empty');
-                });
+                const text = await callApiWithFallback(
+                    `/api/ai?q=${encodeURIComponent(query)}`,
+                    (data) => (data?.status && data?.result ? String(data.result).trim() : '')
+                );
 
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
                 await sock.sendMessage(from, { text }, { quoted: msg });
@@ -282,11 +289,10 @@ module.exports = [
 
             await sock.sendMessage(from, { react: { text: '🐋', key: msg.key } });
             try {
-                const answer = await withRetry(async () => {
-                    const { data } = await axios.get(`${API_BASE}/api/deepseek?prompt=${encodeURIComponent(query)}`, { timeout: 60000 });
-                    if (data?.status && data?.result?.response) return String(data.result.response).trim();
-                    throw new Error('empty');
-                });
+                const answer = await callApiWithFallback(
+                    `/api/deepseek?prompt=${encodeURIComponent(query)}`,
+                    (data) => (data?.status && data?.result?.response ? String(data.result.response).trim() : '')
+                );
 
                 await sock.sendMessage(from, { react: { text: '✨', key: msg.key } });
                 await sock.sendMessage(from, { text: answer }, { quoted: msg });
@@ -310,11 +316,10 @@ module.exports = [
 
             await sock.sendMessage(from, { react: { text: '💎', key: msg.key } });
             try {
-                const text = await withRetry(async () => {
-                    const { data } = await axios.get(`${API_BASE}/api/gemini?q=${encodeURIComponent(query)}`, { timeout: 60000 });
-                    if (data?.status && data?.result) return String(data.result).trim();
-                    throw new Error('empty');
-                });
+                const text = await callApiWithFallback(
+                    `/api/gemini?q=${encodeURIComponent(query)}`,
+                    (data) => (data?.status && data?.result ? String(data.result).trim() : '')
+                );
 
                 await sock.sendMessage(from, { react: { text: '✨', key: msg.key } });
                 await sock.sendMessage(from, { text }, { quoted: msg });
@@ -341,18 +346,28 @@ module.exports = [
                 return reply(
                     `⚠️ *Provide a math problem or reply to a math image!*\n` +
                     `_Text: ${p}mathgpt 2+2_\n` +
-                    `_Image: Reply to a math photo with ${p}mathgpt_` ); }  await sock.sendMessage(from, { react: { text: '🧮', key: msg.key } }); try { let apiUrl; if (imgMedia) { const stream = await downloadContentFromMessage(imgMedia.node, imgMedia.type); const buf = await streamToBuffer(stream); const imgUrl = await uploadImageBuffer(buf, 'math'); apiUrl = `${API_BASE}/api/mathgpt?image=${encodeURIComponent(imgUrl)}` + (query ? `&q=${encodeURIComponent(query)}` : '');
+                    `_Image: Reply to a math photo with ${p}mathgpt_`
+                );
+            }
+
+            await sock.sendMessage(from, { react: { text: '🧮', key: msg.key } });
+            try {
+                let apiPath;
+                if (imgMedia) {
+                    const stream = await downloadContentFromMessage(imgMedia.node, imgMedia.type);
+                    const buf = await streamToBuffer(stream);
+                    const imgUrl = await uploadImageBuffer(buf, 'math');
+                    apiPath = `/api/mathgpt?image=${encodeURIComponent(imgUrl)}` + (query ? `&q=${encodeURIComponent(query)}` : '');
                 } else if (isUrl) {
-                    apiUrl = `${API_BASE}/api/mathgpt?image=${encodeURIComponent(query)}`;
+                    apiPath = `/api/mathgpt?image=${encodeURIComponent(query)}`;
                 } else {
-                    apiUrl = `${API_BASE}/api/mathgpt?q=${encodeURIComponent(query)}`;
+                    apiPath = `/api/mathgpt?q=${encodeURIComponent(query)}`;
                 }
 
-                const answer = await withRetry(async () => {
-                    const { data } = await axios.get(apiUrl, { timeout: 60000 });
-                    if (data?.status && data?.result?.answer) return String(data.result.answer).trim();
-                    throw new Error('empty');
-                });
+                const answer = await callApiWithFallback(
+                    apiPath,
+                    (data) => (data?.status && data?.result?.answer ? String(data.result.answer).trim() : '')
+                );
 
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
                 await sock.sendMessage(from, { text: answer }, { quoted: msg });
@@ -376,11 +391,10 @@ module.exports = [
 
             await sock.sendMessage(from, { react: { text: '📝', key: msg.key } });
             try {
-                const text = await withRetry(async () => {
-                    const { data } = await axios.get(`${API_BASE}/api/notegpt?prompt=${encodeURIComponent(query)}`, { timeout: 60000 });
-                    if (data?.status && data?.result?.text) return String(data.result.text).trim();
-                    throw new Error('empty');
-                });
+                const text = await callApiWithFallback(
+                    `/api/notegpt?prompt=${encodeURIComponent(query)}`,
+                    (data) => (data?.status && data?.result?.text ? String(data.result.text).trim() : '')
+                );
 
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
                 await sock.sendMessage(from, { text }, { quoted: msg });
@@ -393,7 +407,7 @@ module.exports = [
     // 8. STORY AI
     {
         command: 'storyai',
-        aliases: [ 'writestory'],
+        aliases: ['story', 'writestory'],
         category: 'ai',
         async execute(sock, msg, args, { reply, prefix }) {
             const from = msg.key.remoteJid;
@@ -404,11 +418,10 @@ module.exports = [
 
             await sock.sendMessage(from, { react: { text: '📖', key: msg.key } });
             try {
-                const story = await withRetry(async () => {
-                    const { data } = await axios.get(`${API_BASE}/api/storyai?text=${encodeURIComponent(query)}`, { timeout: 60000 });
-                    if (data?.status && data?.result?.story) return String(data.result.story).trim();
-                    throw new Error('empty');
-                });
+                const story = await callApiWithFallback(
+                    `/api/storyai?text=${encodeURIComponent(query)}`,
+                    (data) => (data?.status && data?.result?.story ? String(data.result.story).trim() : '')
+                );
 
                 await sock.sendMessage(from, { react: { text: '✨', key: msg.key } });
                 await sock.sendMessage(from, { text: story }, { quoted: msg });
@@ -432,11 +445,10 @@ module.exports = [
 
             await sock.sendMessage(from, { react: { text: '💬', key: msg.key } });
             try {
-                const response = await withRetry(async () => {
-                    const { data } = await axios.get(`${API_BASE}/api/talkai?q=${encodeURIComponent(query)}`, { timeout: 60000 });
-                    if (data?.status && data?.result?.response) return String(data.result.response).trim();
-                    throw new Error('empty');
-                });
+                const response = await callApiWithFallback(
+                    `/api/talkai?q=${encodeURIComponent(query)}`,
+                    (data) => (data?.status && data?.result?.response ? String(data.result.response).trim() : '')
+                );
 
                 await sock.sendMessage(from, { react: { text: '✨', key: msg.key } });
                 await sock.sendMessage(from, { text: response }, { quoted: msg });
