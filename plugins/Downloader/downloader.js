@@ -1,4 +1,4 @@
-// File: plugins/downloader/downloader.js
+// File: plugins/Downloader/downloader.js
 const axios = require('axios');
 const https = require('https');
 const fs = require('fs');
@@ -6,18 +6,40 @@ const fsp = fs.promises;
 const os = require('os');
 const path = require('path');
 
+const igMod = require('../../lib/scraper/ig');
+const fbMod = require('../../lib/scraper/fb');
+const pinMod = require('../../lib/scraper/pin');
+
 const API_BASES = [
     (process.env.NORA_API || 'https://nora-api-3u2w.onrender.com').replace(/\/+$/, ''),
     (process.env.KIRAXMD_API || 'https://kiraxmd-api.onrender.com').replace(/\/+$/, '')
 ].filter((v, i, a) => v && a.indexOf(v) === i);
 
-const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const ipv4Agent = new https.Agent({ family: 4, keepAlive: false });
 const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
 const MAX_MEDIA_BYTES = 1024 * 1024 * 1024; // 1 GB max cap
 const DOC_THRESHOLD_MB = 60;                // <= 60 MB video, > 60 MB document
 
-async function fetchApiWithFallback(apiPath, timeout = 35000, validator = null) {
+// Safe resolver (works even after obfuscation)
+function resolveScraper(mod, preferredNames = []) {
+    if (typeof mod === 'function') return mod;
+    if (mod && typeof mod === 'object') {
+        for (const name of preferredNames) {
+            if (typeof mod[name] === 'function') return mod[name];
+        }
+        const firstFn = Object.values(mod).find((v) => typeof v === 'function');
+        if (firstFn) return firstFn;
+    }
+    return null;
+}
+
+const scrapeInstagram = resolveScraper(igMod, ['scrapeInstagram', 'igdl', 'default']);
+const scrapeFacebook = resolveScraper(fbMod, ['scrapeFacebook', 'fbdl', 'default']);
+const scrapePinterest = resolveScraper(pinMod, ['scrapePinterest', 'pindl', 'default']);
+
+// Used only for lightweight pinsearch API
+async function fetchApiWithFallback(apiPath, timeout = 30000, validator = null) {
     let lastErr = null;
     for (const base of API_BASES) {
         for (let i = 1; i <= 2; i++) {
@@ -42,56 +64,24 @@ async function fetchApiWithFallback(apiPath, timeout = 35000, validator = null) 
     throw lastErr || new Error('API request failed.');
 }
 
-function extractFbUrl(text = '') {
-    const match = String(text).match(/https?:\/\/(?:[\w-]+\.)?(?:facebook\.com|fb\.watch|fb\.gg)\/[^\s<>'"]+/i);
+function getQuotedText(msg) {
+    const q = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+    return q?.conversation || q?.extendedTextMessage?.text || q?.imageMessage?.caption || q?.videoMessage?.caption || '';
+}
+
+function extractIgUrl(text = '') {
+    const match = String(text).match(/https?:\/\/(?:www\.|m\.)?(?:instagram\.com|instagr\.am)\/[^\s<>'"]+/i);
     return match ? match[0].replace(/[)\]\.,!?>]+$/, '') : '';
 }
 
-function extractFbVideoUrls(data) {
-    const candidates = [];
-    const seen = new Set();
+function extractFbUrl(text = '') {
+    const match = String(text).match(/https?:\/\/(?:[\w-]+\.)?(?:facebook\.com|fb\.watch|fb\.gg|fb\.com)\/[^\s<>'"]+/i);
+    return match ? match[0].replace(/[)\]\.,!?>]+$/, '') : '';
+}
 
-    const addUrl = (u, priority = 1) => {
-        if (typeof u !== 'string') return;
-        const clean = u.trim();
-        if (!/^https?:\/\//i.test(clean) || seen.has(clean)) return;
-        seen.add(clean);
-        candidates.push({ url: clean, priority });
-    };
-
-    const scan = (node, depth = 0) => {
-        if (!node || depth > 4) return;
-        if (typeof node === 'string') {
-            addUrl(node, 1);
-            return;
-        }
-        if (Array.isArray(node)) {
-            for (const item of node) {
-                if (typeof item === 'string') {
-                    addUrl(item, 1);
-                } else if (item && typeof item === 'object') {
-                    const q = String(item.quality || item.resolution || item.label || item.type || '').toLowerCase();
-                    const prio = /1080|hd|high/.test(q) ? 3 : (/720/.test(q) ? 2 : 1);
-                    addUrl(item.hd || item.hd_url || item.high, 3);
-                    addUrl(item.url || item.download || item.download_url || item.download_link || item.video || item.video_url || item.link, prio);
-                    addUrl(item.sd || item.sd_url || item.low, 0);
-                }
-            }
-            return;
-        }
-        if (typeof node === 'object') {
-            addUrl(node.hd || node.hd_url || node.HD || node.high, 3);
-            addUrl(node.video || node.video_url || node.download || node.download_url || node.download_link || node.url || node.link, 2);
-            addUrl(node.sd || node.sd_url || node.SD || node.low, 1);
-
-            for (const key of ['result', 'data', 'videos', 'media', 'links', 'formats', 'downloads']) {
-                if (node[key]) scan(node[key], depth + 1);
-            }
-        }
-    };
-
-    scan(data);
-    return candidates.sort((a, b) => b.priority - a.priority).map((c) => c.url);
+function extractPinUrl(text = '') {
+    const match = String(text).match(/https?:\/\/(?:[\w-]+\.)?(?:pinterest\.[a-z.]+|pin\.it)\/[^\s<>'"]+/i);
+    return match ? match[0].replace(/[)\]\.,!?>]+$/, '') : '';
 }
 
 // Streams remote media directly to /tmp (uses almost 0 MB RAM -> prevents 256 MiB SIGKILL)
@@ -156,7 +146,7 @@ async function downloadStreamToTemp(url, referer = '', maxBytes = MAX_MEDIA_BYTE
                 writer.on('finish', () => {
                     if (settled) return;
                     settled = true;
-                    if (total < 4096) {
+                    if (total < 1024) {
                         fsp.unlink(tempPath).catch(() => {});
                         return reject(new Error('Downloaded file too small'));
                     }
@@ -181,7 +171,7 @@ async function downloadStreamToTemp(url, referer = '', maxBytes = MAX_MEDIA_BYTE
 
 module.exports = [
     // ==========================================
-    // 📸 1. INSTAGRAM DOWNLOADER (RAM-Safe Streaming)
+    // 📸 1. INSTAGRAM DOWNLOADER (Local Scraper)
     // ==========================================
     {
         command: 'ig',
@@ -189,36 +179,28 @@ module.exports = [
         category: 'downloader',
         async execute(sock, msg, args, { reply, footerText }) {
             const from = msg.key.remoteJid;
-            let query = args.join(' ').trim();
+            const query = extractIgUrl(args.join(' ').trim()) || extractIgUrl(getQuotedText(msg));
 
             if (!query) {
-                const quotedMsg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-                if (quotedMsg) {
-                    query = quotedMsg.conversation || quotedMsg.extendedTextMessage?.text || '';
-                    const match = query.match(/https?:\/\/(www\.)?instagram\.com\/[^\s]+/);
-                    if (match) query = match[0];
-                }
-            }
-
-            if (!query || !query.includes('instagram.com')) {
                 return reply('⚠️ *Provide a valid Instagram Reel or Post URL!*');
             }
 
             await sock.sendMessage(from, { react: { text: '🔍', key: msg.key } }).catch(() => {});
 
             try {
-                const data = await fetchApiWithFallback(
-                    `/api/insta?url=${encodeURIComponent(query)}`,
-                    30000,
-                    (d) => Boolean(d?.status && d?.result)
-                );
+                if (!scrapeInstagram) throw new Error('Instagram scraper module not loaded.');
 
-                const rawList = Array.isArray(data?.result) ? data.result : (data?.result ? [data.result] : []);
-                const mediaList = rawList
-                    .map((item) => (typeof item === 'string' ? item : (item?.url || item?.download_link || item?.video || item?.image)))
-                    .filter((u) => typeof u === 'string' && u.startsWith('http'));
+                const data = await scrapeInstagram(query);
+                if (!data?.status) {
+                    throw new Error(data?.error || 'Could not find any media. Make sure the account is public.');
+                }
 
-                if (!data?.status || mediaList.length === 0) {
+                const rawList = Array.isArray(data.result) && data.result.length
+                    ? data.result
+                    : (Array.isArray(data.items) ? data.items.map((i) => i?.url) : []);
+
+                const mediaList = [...new Set(rawList.filter((u) => typeof u === 'string' && u.startsWith('http')))];
+                if (!mediaList.length) {
                     throw new Error('Could not find any media. Make sure the account is public.');
                 }
 
@@ -278,7 +260,7 @@ module.exports = [
     },
 
     // ==========================================
-    // 📘 2. FACEBOOK DOWNLOADER (RAM-Safe /tmp Streaming)
+    // 📘 2. FACEBOOK DOWNLOADER (Local Scraper)
     // ==========================================
     {
         command: 'fb',
@@ -286,10 +268,7 @@ module.exports = [
         category: 'downloader',
         async execute(sock, msg, args, { reply, footerText }) {
             const from = msg.key.remoteJid;
-            const quotedMsg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-            const quotedText = quotedMsg?.conversation || quotedMsg?.extendedTextMessage?.text || quotedMsg?.imageMessage?.caption || quotedMsg?.videoMessage?.caption || '';
-
-            const query = extractFbUrl(args.join(' ').trim()) || extractFbUrl(quotedText);
+            const query = extractFbUrl(args.join(' ').trim()) || extractFbUrl(getQuotedText(msg));
 
             if (!query) {
                 return reply('⚠️ *Provide a valid Facebook Video URL!*');
@@ -299,13 +278,20 @@ module.exports = [
 
             let tempPath = null;
             try {
-                const data = await fetchApiWithFallback(
-                    `/api/fb?url=${encodeURIComponent(query)}`,
-                    45000,
-                    (d) => Boolean(d?.status && d?.result)
-                );
+                if (!scrapeFacebook) throw new Error('Facebook scraper module not loaded.');
 
-                const videoUrls = extractFbVideoUrls(data);
+                const data = await scrapeFacebook(query);
+                if (!data?.status) {
+                    throw new Error(data?.error || 'Video download link not found. Make sure the post is public.');
+                }
+
+                const videoUrls = [...new Set([
+                    data.hd,
+                    data.sd,
+                    ...(Array.isArray(data.result) ? data.result : []),
+                    ...(Array.isArray(data.items) ? data.items.map((i) => i?.url) : [])
+                ].filter((u) => typeof u === 'string' && u.startsWith('http')))];
+
                 if (!videoUrls.length) {
                     throw new Error('Video download link not found. Make sure the post is public.');
                 }
@@ -356,7 +342,7 @@ module.exports = [
     },
 
     // ==========================================
-    // 📌 3. PINTEREST DOWNLOADER & SEARCH (RAM-Safe)
+    // 📌 3. PINTEREST DOWNLOADER (Local) & SEARCH (API)
     // ==========================================
     {
         command: 'pinterest',
@@ -364,14 +350,7 @@ module.exports = [
         category: 'downloader',
         async execute(sock, msg, args, { reply, footerText, prefix }) {
             const from = msg.key.remoteJid;
-            let query = args.join(' ').trim();
-
-            if (!query) {
-                const quotedMsg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-                if (quotedMsg) {
-                    query = (quotedMsg.conversation || quotedMsg.extendedTextMessage?.text || '').trim();
-                }
-            }
+            const query = (args.join(' ').trim() || getQuotedText(msg)).trim();
 
             if (!query) {
                 return reply(
@@ -385,24 +364,22 @@ module.exports = [
 
             let tempPath = null;
             try {
-                const urlMatch = query.match(/https?:\/\/(www\.)?(pinterest\.com|pin\.it)\/[^\s]+/i);
+                const pinUrl = extractPinUrl(query);
 
-                if (urlMatch) {
-                    const pinUrl = urlMatch[0];
-                    const data = await fetchApiWithFallback(
-                        `/api/pinterest?url=${encodeURIComponent(pinUrl)}`,
-                        30000,
-                        (d) => Boolean(d?.url || d?.result?.url || d?.result?.video || d?.result?.image)
-                    );
+                if (pinUrl) {
+                    if (!scrapePinterest) throw new Error('Pinterest scraper module not loaded.');
 
-                    const downloadUrl = data?.url || data?.result?.url || data?.result?.video || data?.result?.image;
-                    if (!downloadUrl) throw new Error('Could not fetch the Pinterest media.');
+                    const data = await scrapePinterest(pinUrl);
+                    const downloadUrl = data?.status ? (data.url || data.result?.[0]) : null;
+                    if (!downloadUrl) {
+                        throw new Error(data?.error || 'Could not fetch the Pinterest media.');
+                    }
 
                     const pinCaption = `*◈ ɴᴏʀᴀ ᴘɪɴᴛᴇʀᴇsᴛ ᴍᴇᴅɪᴀ*\n*⚡ ʜᴅ ᴅᴏᴡɴʟᴏᴀᴅ ✓*`;
                     const dl = await downloadStreamToTemp(downloadUrl, 'https://www.pinterest.com/');
                     tempPath = dl.tempPath;
                     const sizeInMB = dl.size / (1024 * 1024);
-                    const isVideo = dl.contentType.includes('video') || downloadUrl.includes('.mp4') || dl.isMp4Magic;
+                    const isVideo = dl.contentType.includes('video') || /\.mp4(\?|$)/i.test(downloadUrl) || dl.isMp4Magic || data.type === 'video';
 
                     if (isVideo) {
                         if (sizeInMB > DOC_THRESHOLD_MB) {
@@ -422,17 +399,19 @@ module.exports = [
                     } else {
                         await sock.sendMessage(from, { image: { url: tempPath }, caption: pinCaption + (footerText || '') }, { quoted: msg });
                     }
+
                     await sock.sendMessage(from, { react: { text: '✅', key: msg.key } }).catch(() => {});
                     return;
                 }
 
+                // Lightweight search stays on API
                 const data = await fetchApiWithFallback(
                     `/api/pinsearch?q=${encodeURIComponent(query)}`,
                     30000,
                     (d) => Boolean(d?.status && Array.isArray(d?.result) && d.result.length)
                 );
 
-                const list = Array.isArray(data?.result) ? data.result.filter(x => x.image_url) : [];
+                const list = Array.isArray(data?.result) ? data.result.filter((x) => x.image_url) : [];
                 if (!data?.status || !list.length) {
                     throw new Error('No Pinterest images found for that query.');
                 }
@@ -447,6 +426,7 @@ module.exports = [
 
                 await sock.sendMessage(from, { react: { text: '✅', key: msg.key } }).catch(() => {});
             } catch (e) {
+                console.error('❌ [PIN ERROR]:', e.message);
                 await sock.sendMessage(from, { react: { text: '❌', key: msg.key } }).catch(() => {});
                 await sock.sendMessage(from, { text: `❌ *ꜰᴀɪʟᴇᴅ:* ${e.message}` + (footerText || '') }, { quoted: msg });
             } finally {
