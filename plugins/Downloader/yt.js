@@ -999,19 +999,3 @@ module.exports = [
         }
     }
 ];
-NODE_PATH="$(npm root -g)" \
-NODE_OPTIONS="--dns-result-order=ipv4first" \
-GD="https://drive.google.com/file/d/.../view" \
-TT="https://www.tiktok.com/@.../video/..." \
-TW="https://x.com/.../status/..." \
-node -e '
-const fs=require("fs"),path=require("path");
-const tests=[["gdrive.js","scrapeGdrive","GD"],["tiktok.js","scrapeTikTok","TT"],["twitter.js","scrapeTwitter","TW"]];
-(async()=>{
-  for(const [f,fn,env] of tests){
-    const u=(process.env[env]||"").trim(); if(!u) continue;
-    const t0=Date.now(), r=await require(path.resolve("lib/scraper",f))[fn](u);
-    const s=((Date.now()-t0)/1000).toFixed(1);
-    console.log(f, r?.status ? `LIVE PASS (${s}s) ${String(r.result?.[0]||r.url||"").slice(0,65)}` : `LIVE FAIL (${s}s) ${r?.error}`);
-  }
-})();'
