@@ -5,6 +5,7 @@ const fs = require('fs');
 const fsp = fs.promises;
 const os = require('os');
 const path = require('path');
+const { acquireHeavyLock } = require('../../lib/heavyLock');
 
 const igMod = require('../../lib/scraper/ig');
 const fbMod = require('../../lib/scraper/fb');
@@ -187,6 +188,7 @@ module.exports = [
 
             await sock.sendMessage(from, { react: { text: '🔍', key: msg.key } }).catch(() => {});
 
+            let release = () => {};
             try {
                 if (!scrapeInstagram) throw new Error('Instagram scraper module not loaded.');
 
@@ -203,6 +205,8 @@ module.exports = [
                 if (!mediaList.length) {
                     throw new Error('Could not find any media. Make sure the account is public.');
                 }
+
+                release = await acquireHeavyLock({ sizeBytes: 0 });
 
                 const instaCaption = `*◈ ɴᴏʀᴀ ɪɴsᴛᴀ ᴅᴏᴡɴʟᴏᴀᴅᴇʀ*\n*⚡ ʜᴅ ᴅᴏᴡɴʟᴏᴀᴅ ✓*`;
                 let sentCount = 0;
@@ -255,6 +259,8 @@ module.exports = [
                 console.error('❌ [IG ERROR]:', e.message);
                 await sock.sendMessage(from, { react: { text: '❌', key: msg.key } }).catch(() => {});
                 await sock.sendMessage(from, { text: `❌ *ꜰᴀɪʟᴇᴅ:* ${e.message}` + (footerText || '') }, { quoted: msg });
+            } finally {
+                release();
             }
         }
     },
@@ -277,6 +283,7 @@ module.exports = [
             await sock.sendMessage(from, { react: { text: '🔍', key: msg.key } }).catch(() => {});
 
             let tempPath = null;
+            let release = () => {};
             try {
                 if (!scrapeFacebook) throw new Error('Facebook scraper module not loaded.');
 
@@ -295,6 +302,8 @@ module.exports = [
                 if (!videoUrls.length) {
                     throw new Error('Video download link not found. Make sure the post is public.');
                 }
+
+                release = await acquireHeavyLock({ sizeBytes: 0 });
 
                 let downloaded = null;
                 let lastDlErr = null;
@@ -337,6 +346,7 @@ module.exports = [
                 await sock.sendMessage(from, { text: `❌ *ꜰᴀɪʟᴇᴅ:* ${e.message}` + (footerText || '') }, { quoted: msg });
             } finally {
                 if (tempPath) await fsp.unlink(tempPath).catch(() => {});
+                release();
             }
         }
     },
@@ -363,6 +373,7 @@ module.exports = [
             await sock.sendMessage(from, { react: { text: '🔍', key: msg.key } }).catch(() => {});
 
             let tempPath = null;
+            let release = () => {};
             try {
                 const pinUrl = extractPinUrl(query);
 
@@ -374,6 +385,8 @@ module.exports = [
                     if (!downloadUrl) {
                         throw new Error(data?.error || 'Could not fetch the Pinterest media.');
                     }
+
+                    release = await acquireHeavyLock({ sizeBytes: 0 });
 
                     const pinCaption = `*◈ ɴᴏʀᴀ ᴘɪɴᴛᴇʀᴇsᴛ ᴍᴇᴅɪᴀ*\n*⚡ ʜᴅ ᴅᴏᴡɴʟᴏᴀᴅ ✓*`;
                     const dl = await downloadStreamToTemp(downloadUrl, 'https://www.pinterest.com/');
@@ -431,6 +444,7 @@ module.exports = [
                 await sock.sendMessage(from, { text: `❌ *ꜰᴀɪʟᴇᴅ:* ${e.message}` + (footerText || '') }, { quoted: msg });
             } finally {
                 if (tempPath) await fsp.unlink(tempPath).catch(() => {});
+                release();
             }
         }
     }
